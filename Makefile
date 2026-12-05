@@ -42,6 +42,7 @@ check-485: image-485
 	uv run --script tests/uart485.py $(IMAGES)/485.bin
 
 check: $(addprefix check-,$(FLASH_BOARDS))
+	cargo run --quiet --locked --example check_block_edits < tests/fixtures/block_edits.txt
 	uv run --script tests/inspect_isp.py $(addprefix $(IMAGES)/,$(addsuffix .bin,$(FLASH_BOARDS)))
 	cargo fmt --check
 	RUSTC_BOOTSTRAP=1 python3 tests/panic_guard.py

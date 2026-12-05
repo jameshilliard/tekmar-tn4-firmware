@@ -184,11 +184,22 @@ old_fields[old_len] new_fields[remaining]`. Fields are positional. Use the
 support mask and all old bytes from the addressed peer, and a documented
 [block writer](tn4-blocks.md). The gateway rejects read-only blocks, wrong
 lengths or selectors, changes to unsupported bytes, and no-op proposals.
-Block 0F can extend five old bytes with its prescribed zero; 2E can have
-three or four words. 5A permits only a runtime reset to zero.
+Block 0F can extend five old bytes with its prescribed zero. A supported
+sixth byte must be copied exactly; an unsupported nonzero sixth byte
+rejects the edit. Block 2E can have three or four words. Block 5A permits
+only a runtime reset to zero.
 
 Response:Update echoes the request on admission. The port shares its slot
-and deadline with Normal reads. The gateway sends an addressed `2D7`,
+and deadline with Normal reads. For [display units](tn4-blocks.md#display-units)
+(`14`) and the [654 timers](tn4-frames.md#addressed-snowmelt-blocks)
+(`74/75/79`), the gateway first sends an addressed block-zero read.
+The peer on that port/subnet/node must report all three product bytes
+and both J bytes (mask includes `1F`); no Z byte or cached identity is
+needed. A disallowed model or reported access level, an incomplete model
+reply, or a later conflicting product/J before the write cancels the
+edit. These checks do not change the host request or restart the deadline.
+
+For the setting itself the gateway sends an addressed `2D7`,
 waits for a fresh matching `2E7`, and compares the support mask and **every
 baseline byte**, including siblings the user did not edit. A mismatch, even
 one observed while waiting to acquire the line for the update, retires the
@@ -205,11 +216,13 @@ is reported even if the admission deadline elapses. This is not a lock on the
 remote device: a physical edit can still race the final transmission.
 
 The one terminal Report is `port:u8 end:u8 guard_tx:u8 update_tx:u8`.
-End 0 means update attempted (not applied), 1 baseline changed, 2 expired
-before the update, 3 guard transmission failed, 4 update TX pin unavailable,
-5 target address changed.
-TX: 00 ACK, 01 no ACK, 02 arbitration lost, 03 echo mismatch, 04 bad end,
-05 missed timing, FE pin unavailable, FF no completed attempt. For ends 1,
+End 0 means update attempted (not applied), 1 baseline changed or model guard
+not satisfied, 2 expired before the update, 3 guard transmission failed,
+4 update TX pin unavailable, 5 target address changed.
+For an edit requiring identification, `guard_tx` describes the most recent
+guard transmission (identity or setting read). TX: 00 ACK, 01 no ACK,
+02 arbitration lost, 03 echo mismatch, 04 bad end, 05 missed timing,
+FE pin unavailable, FF no completed attempt. For ends 1,
 2, 3 and 5, update_tx is FF. End 5 can precede the guard transmission.
 Admission, a link ACK, and the guard's matching
 report **are not write confirmation**. After a possibly delivered update,

@@ -300,12 +300,14 @@ known update encodings, **not** a promise every model accepts every edit.
 | Blocks (hex) | Editable data |
 | --- | --- |
 | 03, 05..07, 09 | Heating mode/CPH/air group; heat, cool, floor and ventilation targets in setback order. Floor also has a maximum. |
-| 0E, 0F | Scene settings, schedule IDs, cycling rate, daily event selection and optimum start. The 483 writer always sets the sixth schedule-setup byte to zero, even though its reader calls it RTC setback enable. Do not offer that byte as editable or clear it as a side effect when it is nonzero. |
+| 0E, 0F | Scene settings, schedule IDs, cycling rate, daily event selection and optimum start. The sixth schedule-setup byte, called RTC setback enable by the 483 reader, is never editable; see the [five- and six-byte layouts](tn4-frames.md#weekly-schedules). |
 | 10..13, 38..3B | Seven weekdays per event; multi-schedule also packs master, cycling and event-count flags with the selector. Preserve the low three selector bits when editing these flags. Day byte 144 means disabled. |
+| 14 | [Display units only](#display-units), on an identified model with a software units setting. |
 | 1C..21, 43, 44, 4C, 98..A2 | Relay, boiler, pump and heat-pump hours, savings-time and output counters. Indexed runtimes keep their complete selector byte. Counter updates can destroy operating history. |
 | 24..27 | DHW and setpoint exchange, application and operating setup. Unsupported placeholders can be nonzero and must survive unchanged. |
 | 28..31 | Setpoint, hot-tub, DHW, floor and pool targets. Use whole little-endian words. The six-byte `2E` floor variant omits maximum; do not extend it to eight bytes. |
 | 71, 72, 78, A4, A5 | Melt, idle, storm slab targets and humidification/dehumidification setback targets. Changing a slab target does not start a melt. |
+| 74, 75, 79 | [654 run times](tn4-frames.md#addressed-snowmelt-blocks). Each is a complete little-endian minute word, not a start/stop command. |
 
 There is one additional model-level reset: SW 11's reset control sets the
 indexed `5A` TankUsage hours to zero. Its declarative layout is one tank
@@ -319,6 +321,37 @@ word must be supported. On readback, an unambiguous compact report can
 confirm selected fields without requiring unchanged unrelated fields.
 The stock 482 also has a four-data-byte `0D` sensor-setup emitter branch;
 that shorter trace layout is decoded, not treated as a general sensor editor.
+
+### Display units
+
+The 486 preferences layout is six positional bytes: access, display units,
+backlight, clock format, daylight saving and exercise. An update to `14`
+may change **only byte index 1**, with support bit `02` set. Both old and
+new units must be known: 0 Fahrenheit, 1 Celsius. Copy all five siblings
+verbatim, including unsupported nonzero placeholders. Do not expand a
+compact report, truncate an extension, change access, or convert any tN4
+temperature value. Only the front-panel display units change.
+
+The following manuals establish a software units setting. Match **both**
+the supported product number and J in one block-zero reply on the edit's
+physical port, subnet and node. Catalog membership or a units byte alone
+does not establish a writer. When access bit `01` is set, use the reported
+code: Secure 0, Limited 1, User 2, Installer 3, Advanced 4. Reject unknown
+codes. With that bit clear, the first byte is a placeholder, not an access
+level. Do not infer Developer or Advanced permission on a 553.
+
+| Model / menu | Product | J | Allowed reported access for units |
+| --- | --- | --- | --- |
+| [402 Adjust, p. 18](https://www.watts.com/dfsmedia/0533dbba17714b1ab581ab07a4cbb521/81499-source/638820695310000000/402-d-07.pdf#page=18) | 103301 or 104103 | 1191 or 1206 | User, Installer |
+| [530 Adjust, p. 4](https://www.watts.com/dfsmedia/0533dbba17714b1ab581ab07a4cbb521/81644-source/638820698270000000/530-ql-09.pdf#page=4) | 102304 | 1182 | User, Installer |
+| [532 settings, p. 15](https://www.watts.com/dfsmedia/0533dbba17714b1ab581ab07a4cbb521/42950-source/639219216190000000/532-dl-01.pdf#page=15) | 107201 | 1234 | Locked or unlocked; no access-level exclusion |
+| [545 Misc, p. 22](https://www.watts.com/dfsmedia/0533dbba17714b1ab581ab07a4cbb521/81708-source/545-d-06.pdf#page=22) | 99202 | 1128 | User, Installer, Advanced |
+| [553 Display, p. 16](https://www.watts.com/dfsmedia/0533dbba17714b1ab581ab07a4cbb521/42964-source/553-dl-01.pdf#page=16) | 105102 | 1222 or 1336 | User, Installer |
+| [654 Display, p. 17](https://www.watts.com/dfsmedia/0533dbba17714b1ab581ab07a4cbb521/81803-source/638820695340000000/654-d-03.pdf#page=17) | 105801 | 1226 | User, Installer |
+
+These restrictions qualify the Normal writer. Neither a manual menu nor
+the 486 encoding proves that a particular device applied a sent update.
+Read the same block back to confirm it.
 
 ### Scene response settings
 

@@ -35,6 +35,8 @@ TIMING_QUERY = bytes.fromhex("0300 00008000 0300 0000")
 TIMING_STALL_US = 4_000
 EDIT_READ = bytes.fromhex("6d70000b 030000 00008000 00000000")
 EDIT_WRITE = bytes.fromhex("6df00007 0018 0300 000409")
+TIMER_KEY = bytes.fromhex("02001f 7500 0000 03 02 0000 6801")
+TIMER_WRITE = bytes.fromhex("6df00006 001f 7500 6801")
 SCENE = bytes.fromhex("2ff00003 07e001")  # 483 scene 8, eight hours.
 STAGE_PURGE = bytes.fromhex("39f00005 abf5018080")
 STAGE_KEY = bytes.fromhex("039f03 abf5018080")
@@ -118,7 +120,7 @@ def cache_request(bits):
     return None
 
 
-def run(path, ram, fast=False, *, board, normal_reads=False, client_script=None, baud_trial=False, warmup=False):
+def run(path, ram, fast=False, *, board, normal_reads=False, client_script=None, baud_trial=False, warmup=False, timer_trial=False):
     cpu = Uc(UC_ARCH_ARM, UC_MODE_ARM)
     base = 0x40001000 if ram else 0
     if not ram:
@@ -253,6 +255,20 @@ def run(path, ram, fast=False, *, board, normal_reads=False, client_script=None,
         nonlocal phase, jump_at, discovery_end, inventory_at, connect_at
         if phase == "line-cold" and all(line_sends) and len(observed_flags) == 5:
             assert all([b for b, _ in tx] == [init] for tx in line_sends)
+            if timer_trial:
+                # Port 2, node 31 is outside the stock inventory. Only a
+                # fresh identity and exact setting report authorize the update.
+                phase = "edit-timer"
+                peers.add(2)
+                exchanges[2].extend((
+                    (bytes.fromhex("6d70000b 0000 00 00000040 00000000"),
+                     bytes.fromhex("6e7007c8 00001f 499d01 ca04")),
+                    (bytes.fromhex("6d70000b 7500 00 00000040 00000000"),
+                     bytes.fromhex("6e7007c5 750003 0000")),
+                    (TIMER_WRITE, None),
+                ))
+                connect_host()
+                return
             if warmup:
                 phase = "offline-cache"
                 # An empty 0014 report precedes identification, on a masterless line.
@@ -422,6 +438,7 @@ def run(path, ram, fast=False, *, board, normal_reads=False, client_script=None,
                         assert client_script is None, ("unscripted tN4 transmit", p, wire)
                         assert wire != protected_bits(GROUP_READ) + "0" * tail, "duplicate group read"
                         assert wire != protected_bits(EDIT_WRITE) + "0" * tail, "unexpected duplicate or stale edit"
+                        assert wire != protected_bits(TIMER_WRITE) + "0" * tail, "unrequested timer edit"
                         assert wire != protected_bits(SCENE) + "0" * tail, "unrequested scene copy"
                         assert not raw_mode and not phase.startswith("line-") and phase != "cycle-read", (p, phase, wire)
                         drive_bits.clear()
@@ -667,6 +684,8 @@ def run(path, ram, fast=False, *, board, normal_reads=False, client_script=None,
     corrupt[-2] ^= 1
     if client_script is not None or baud_trial or warmup:
         pass  # The client supplies all UART commands after power-on discovery.
+    elif timer_trial:
+        extension(17, TIMER_KEY, True)
     elif normal_reads:
         extension(14, b"\x01")
         extension(14, bytes.fromhex("014203"))
@@ -919,6 +938,15 @@ def run(path, ram, fast=False, *, board, normal_reads=False, client_script=None,
                     extension(17, EDIT_KEY)  # Request must never mutate.
                     extension(17, EDIT_KEY, True)
             elif method == 0x544bf011:
+                if timer_trial:
+                    assert phase == "edit-timer"
+                    if data[0] == 3:
+                        assert data[5:] == TIMER_KEY
+                    else:
+                        assert data[0] == 2 and data[5:] == bytes([2,0,0,0])
+                        phase = "timer-complete"
+                        cpu.emu_stop()
+                    return
                 assert phase in ("edit-guard", "edit-stale")
                 if data[0] == 3:
                     assert data[5:] == EDIT_KEY
@@ -1550,7 +1578,7 @@ def run(path, ram, fast=False, *, board, normal_reads=False, client_script=None,
         else:
             incoming.extend(queued)
 
-    if not normal_reads and client_script is None and not baud_trial and not warmup:
+    if not normal_reads and client_script is None and not baud_trial and not warmup and not timer_trial:
         connect_host()
     acr = 0
     dlab = False
@@ -1690,6 +1718,12 @@ def run(path, ram, fast=False, *, board, normal_reads=False, client_script=None,
     painted = bytes(cpu.mem_read(floor, top - floor))
     free = len(painted) - len(painted.lstrip(b"\xa5"))
     assert free >= 256, free
+    if timer_trial:
+        assert phase == "timer-complete" and not any(exchanges), (phase, actual[-8:])
+        assert actual.count((6, bytes.fromhex("0311f04b54") + TIMER_KEY)) == 1
+        assert received_rx_acks == expected_rx_acks and observed_flags == expected_flags
+        print(f"ARM Normal: model-qualified 654 timer compare and write; untouched stack {free} bytes")
+        return
     if warmup:
         assert cache_done and cache_seen == cache_expected and not queued and not training
         print(f"ARM Normal: autonomous cache walk without UART, skipped cached and silent blocks; untouched stack {free} bytes")
@@ -1787,3 +1821,4 @@ if __name__ == "__main__":
             run(args.image, False, board=board, warmup=True)
         run(args.image, args.ram, args.fast, board=board)
         run(args.image, args.ram, args.fast, board=board, normal_reads=True)
+        run(args.image, args.ram, args.fast, board=board, timer_trial=True)

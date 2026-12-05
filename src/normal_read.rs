@@ -245,8 +245,8 @@ impl Query {
         Request::gateway_class_zero(port, message::BLOCK_REQUEST, &self.payload())
     }
 
-    fn matching_bit(self, body: &[u8]) -> Option<u32> {
-        let [a, b, c, d, lo, hi, support, data @ ..] = body else {
+    fn report(self, body: &[u8]) -> Option<(u32, &[u8])> {
+        let [a, b, c, d, lo, hi, fields @ ..] = body else {
             return None;
         };
         let header = u32::from_be_bytes([*a, *b, *c, *d]);
@@ -256,14 +256,25 @@ impl Query {
             && (header >> tn4::SUBNET_SHIFT) as u8 == self.subnet
             && self.nodes & bit != 0
             && (header as usize & tn4::PAYLOAD_MASK as usize) + HEADER_BYTES == body.len()
-            && [*lo, *hi] == self.block
-            && block::report_layout(*support, data.len()).is_some()
+            && [*lo, *hi] == self.block)
+            .then_some((bit, fields))
+    }
+
+    fn valid_instance(self, fields: &[u8]) -> bool {
+        let Some((&support, data)) = fields.split_first() else {
+            return false;
+        };
+        block::report_layout(support, data.len()).is_some()
             && (self.selector_mask == 0
                 || support & 1 != 0
                     && data
                         .first()
-                        .is_some_and(|value| value & self.selector_mask == self.selector)))
-        .then_some(bit)
+                        .is_some_and(|value| value & self.selector_mask == self.selector))
+    }
+
+    fn matching_bit(self, body: &[u8]) -> Option<u32> {
+        let (bit, fields) = self.report(body)?;
+        self.valid_instance(fields).then_some(bit)
     }
 }
 

@@ -200,11 +200,29 @@ The 483's snowmelt adjustment editor writes the two-byte target for
 Melt, Idle or Storm. Its UI uses 20 F as a display substitute for Off,
 but its encoder sends **0000**, not the degH encoding of 20 F (1050).
 Changing a target does not start or stop the system. Read the block
-back for confirmation. The other layouts describe data, not evidence
-that a device accepts writes to counters, sensors or installer settings.
-See the [654 manual](https://www.watts.com/dfsmedia/0533dbba17714b1ab581ab07a4cbb521/81803-source/638820695340000000/654-d-03.pdf)
-for operating conditions and the distinction between set temperatures
-and enabling a group.
+back for confirmation.
+
+The 486 sends `74`, `75` and `79` as plain two-byte addressed updates.
+On a **654** (product 105801, J1226), require report support exactly
+`03` and exactly two little-endian minute bytes. Both baseline and
+proposal must be in the setting's range. The
+[654 Set Temp menu, p. 14](https://www.watts.com/dfsmedia/0533dbba17714b1ab581ab07a4cbb521/81803-source/638820695340000000/654-d-03.pdf#page=14)
+documents these settings for PWM, boiler, mixing or electric applications:
+
+| Block | Stored duration | Minutes (inclusive) | Additional menu condition |
+| --- | --- | --- | --- |
+| `74` | Manual melt run time | 30..1440 | None |
+| `75` | Extra melting after drying | 0..360 | A 090/094 snow/ice sensor or Track Zone on |
+| `79` | Storm run time | 30..1440 | Storm target set to a temperature, not Off |
+
+For example, 360 minutes is `68 01`; 1440 is `A0 05`. Zero in `75`
+means no extra minutes, not a command to stop. Neither `74` nor `79`
+has a zero/Off value. Do not infer a minimum adjustment step or apply
+these ranges to another snowmelt model. Clients check application and
+setting eligibility; panel visibility is not a tN4 access-control rule.
+A separate readback on a 654 has confirmed an operator's `75` change.
+The layout and manual ranges alone are not proof of application of
+`74` or `79`, or of writes to counters, sensors or other installer settings.
 
 ### System scenes
 
@@ -329,9 +347,12 @@ rewrite. Do not rewrite 0F when it could demote an existing or proposed
 heat or cool master; editing an event row does not rewrite 0F.
 
 A 553 can return exactly five positional setup bytes with no sixth support
-bit. The 483 writer's sixth byte is a literal zero, so this layout is
-sufficient to construct its six-byte write. Do not invent any of the first
-five bytes from a shorter report or clear a nonzero sixth byte.
+bit. In that form append zero for the six-byte update. The 483 writer
+always emits a literal zero. With six positional bytes and bit `20` set,
+Normal instead copies the sixth byte exactly, even when nonzero.
+It is never editable. With bit `20` clear,
+reject a nonzero sixth byte rather than interpreting it or clearing it.
+Do not invent bytes from a shorter or compact report.
 
 ### Plant output subtypes
 

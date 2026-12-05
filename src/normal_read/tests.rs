@@ -337,6 +337,6 @@ fn malformed_unsupported_or_wrong_instance_edits_do_not_reach_the_bus() {
         (0..=u16::MAX)
             .filter(|&b| edit::layout(b).is_some())
             .count(),
-        55 // 54 explicit writers, and the documented zero-only tank runtime reset
+        59 // 54 explicit writers, tank reset, display units, and three 654 timers
     );
 }

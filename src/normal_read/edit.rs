@@ -6,9 +6,21 @@ use crate::tn4::{
 };
 use crate::trpc::{Reply, method};
 
+mod model;
+use model::Model;
+#[cfg(test)]
+mod tests;
+
 const MAX_FIELDS: usize = u8::BITS as usize; // one support bit per positional byte
 const TARGET_PREFIX: usize = 4; // subnet, node, block u16
 const QUERY_BYTES: usize = 6;
+const SCHEDULE_SETUP: u16 = 0x0f;
+const RTC_SETBACK: usize = 5;
+
+fn preserves_rtc(support: u8, before: &[u8], proposed: &[u8]) -> bool {
+    let rtc = before.get(RTC_SETBACK).copied().unwrap_or(0);
+    (support & (1 << RTC_SETBACK) != 0 || rtc == 0) && proposed.get(RTC_SETBACK) == Some(&rtc)
+}
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 #[repr(u8)]
@@ -22,25 +34,31 @@ enum End {
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
+enum Guard {
+    Model,
+    Baseline,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
 enum Phase {
-    Read,
-    Listening,
+    Read(Guard),
+    Listening(Guard),
     Write,
     Writing,
     Done(End),
     Idle,
 }
 
-// Positional sizes and selector masks of the 483 block writers and tank reset. A reader
-// existing for a block is not evidence that a writer exists for it.
+// Positional sizes and selector masks of documented updates. A reader alone is not a writer.
 pub(super) fn layout(block: u16) -> Option<(usize, u8)> {
     Some(match block {
         0x03 => (3, 0),
         0x05 | 0x06 | 0x09 | 0xa4 | 0xa5 => (5, 0),
-        0x07 | 0x0f | 0x25 => (6, 0),
+        0x07 | SCHEDULE_SETUP | model::PREFERENCES | 0x25 => (6, 0),
         0x0e | 0x24 | 0x26 | 0x27 | 0x28 | 0x2a | 0x2c | 0x2e | 0x30 => (8, 0),
         0x10..=0x13 => (7, 0),
         0x1c..=0x21 | 0x4c | 0x71 | 0x72 | 0x78 | 0x99..=0xa2 => (2, 0),
+        b if model::timer_range(b).is_some() => (size_of::<u16>(), 0),
         0x29 | 0x2b | 0x2d | 0x2f | 0x31 => (4, 0),
         0x38..=0x3b => (8, 7),
         0x43 | 0x44 | 0x5a | 0x98 => (3, 0xff),
@@ -54,6 +72,7 @@ pub struct BlockEdit {
     support: u8,
     before: heapless::Vec<u8, MAX_FIELDS>,
     proposed: heapless::Vec<u8, MAX_FIELDS>,
+    bound: Option<Model>,
     phase: Phase,
     start: u32,
     baseline_tx: u8,
@@ -76,7 +95,7 @@ impl BlockEdit {
         if block == 0x2e && before.len() == 6 {
             size = 6;
         }
-        let pad = block == 0x0f && before.len() == 5;
+        let pad = block == SCHEDULE_SETUP && before.len() == RTC_SETBACK;
         if before.len() + usize::from(pad) != size
             || proposed.len() != size
             || support == 0
@@ -90,9 +109,7 @@ impl BlockEdit {
                     || proposed
                         .first()
                         .is_none_or(|value| value & mask != query.selector)))
-            || (block == 0x0f
-                && (proposed.get(5).copied() != Some(0)
-                    || before.get(5).copied().unwrap_or(0) != 0))
+            || (block == SCHEDULE_SETUP && !preserves_rtc(support, before, proposed))
             || (block == 0x5a && proposed.get(1..).is_none_or(|rest| rest != [0, 0]))
             || before
                 .iter()
@@ -103,13 +120,15 @@ impl BlockEdit {
         {
             return None;
         }
+        let guard = model::guard(block, support, before, proposed)?;
         Some(Self {
             query,
             node,
             support,
             before: heapless::Vec::from_slice(before).ok()?,
             proposed: heapless::Vec::from_slice(proposed).ok()?,
-            phase: Phase::Read,
+            bound: None,
+            phase: Phase::Read(guard),
             start,
             baseline_tx: TX_NOT_SENT,
             update_tx: TX_NOT_SENT,
@@ -128,11 +147,18 @@ impl BlockEdit {
             .then_some((self.query.subnet, self.node))
     }
     pub(super) fn queued(&self) -> bool {
-        matches!(self.phase, Phase::Read | Phase::Write)
+        matches!(self.phase, Phase::Read(_) | Phase::Write)
+    }
+    fn identity_query(&self) -> Query {
+        Query {
+            block: [tn4::block::DEVICE_INFO, 0],
+            ..self.query
+        }
     }
     pub(super) fn frame(&self, port: u8) -> Option<Request> {
         match self.phase {
-            Phase::Read => self.query.frame(port),
+            Phase::Read(Guard::Model) => self.identity_query().frame(port),
+            Phase::Read(Guard::Baseline) => self.query.frame(port),
             Phase::Write => {
                 let mut payload = [0; TARGET_PREFIX + MAX_FIELDS];
                 payload[0] = self.query.subnet;
@@ -150,10 +176,10 @@ impl BlockEdit {
     }
     pub(super) fn sent(&mut self, outcome: Outcome) {
         match self.phase {
-            Phase::Read if outcome != Outcome::ArbitrationLost => {
+            Phase::Read(guard) if outcome != Outcome::ArbitrationLost => {
                 self.baseline_tx = outcome_byte(outcome);
                 self.phase = if matches!(outcome, Outcome::Ack | Outcome::NoAck) {
-                    Phase::Listening
+                    Phase::Listening(guard)
                 } else {
                     Phase::Done(End::BaselineFailed)
                 };
@@ -166,11 +192,14 @@ impl BlockEdit {
         }
     }
     pub(super) fn invalidate_on_change(&mut self, body: &[u8]) {
-        if matches!(self.phase, Phase::Read | Phase::Listening | Phase::Write)
-            && self.address_changed(body)
+        if matches!(
+            self.phase,
+            Phase::Read(_) | Phase::Listening(_) | Phase::Write
+        ) && self.address_changed(body)
         {
             self.phase = Phase::Done(End::TargetMoved);
-        } else if matches!(self.phase, Phase::Listening | Phase::Write)
+        } else if (matches!(self.phase, Phase::Listening(_) | Phase::Write)
+            || self.bound.is_some() && self.phase == Phase::Read(Guard::Baseline))
             && self.competing_update(body)
         {
             self.phase = Phase::Done(End::Changed);
@@ -178,16 +207,39 @@ impl BlockEdit {
     }
     pub(super) fn observe(&mut self, body: &[u8]) {
         self.invalidate_on_change(body);
-        if matches!(self.phase, Phase::Listening | Phase::Write)
-            && self.query.matching_bit(body).is_some()
+        // Only a peer reply after the identity request can bind the model. A later
+        // conflicting identification on this route revokes the binding until SOF.
+        if (self.bound.is_some() || self.phase == Phase::Listening(Guard::Model))
+            && matches!(
+                self.phase,
+                Phase::Listening(_) | Phase::Read(Guard::Baseline) | Phase::Write
+            )
+            && let Some((_, fields)) = self.identity_query().report(body)
         {
-            let Some((support, fields)) =
-                body.get(HEADER_BYTES + 2..).and_then(|s| s.split_first())
-            else {
+            let reported = Model::reported(fields);
+            if let Some(bound) = self.bound {
+                if reported != Some(bound) {
+                    self.phase = Phase::Done(End::Changed);
+                }
+            } else if reported.is_some_and(|m| {
+                m.permits(
+                    u16::from_le_bytes(self.query.block),
+                    self.support,
+                    &self.before,
+                )
+            }) {
+                self.bound = reported;
+                self.phase = Phase::Read(Guard::Baseline);
+            } else {
                 self.phase = Phase::Done(End::Changed);
-                return;
-            };
-            self.phase = if *support == self.support && fields == &self.before[..] {
+            }
+            return;
+        }
+        if matches!(self.phase, Phase::Listening(Guard::Baseline) | Phase::Write)
+            && let Some((_, fields)) = self.query.report(body)
+            && (self.query.selector_mask == 0 || self.query.valid_instance(fields))
+        {
+            self.phase = if fields.split_first() == Some((&self.support, &self.before[..])) {
                 Phase::Write
             } else {
                 Phase::Done(End::Changed)
@@ -202,7 +254,7 @@ impl BlockEdit {
         (header >> tn4::MESSAGE_SHIFT) & tn4::MESSAGE_MASK == message::BLOCK_UPDATE
             && tn4::frame_len(header as u8) == body.len()
             && tn4::block::Update::parse(payload).is_some_and(|update| {
-                (update.subnet, update.node, update.block)
+                (update.subnet, update.node & NODE_MASK, update.block)
                     == (self.query.subnet, self.node, self.query.block)
                     && update
                         .fields
@@ -224,7 +276,7 @@ impl BlockEdit {
     }
     pub(super) fn unavailable(&mut self) {
         match self.phase {
-            Phase::Read => {
+            Phase::Read(_) => {
                 self.baseline_tx = TX_PIN_UNAVAILABLE;
                 self.phase = Phase::Done(End::BaselineFailed);
             }
@@ -236,8 +288,10 @@ impl BlockEdit {
         }
     }
     pub(super) fn expire(&mut self, now: u32) {
-        if matches!(self.phase, Phase::Read | Phase::Listening | Phase::Write)
-            && now.wrapping_sub(self.start) >= WINDOW_MS
+        if matches!(
+            self.phase,
+            Phase::Read(_) | Phase::Listening(_) | Phase::Write
+        ) && now.wrapping_sub(self.start) >= WINDOW_MS
         {
             self.phase = Phase::Done(End::Expired);
         }
