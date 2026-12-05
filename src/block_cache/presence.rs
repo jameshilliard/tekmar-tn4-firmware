@@ -40,6 +40,15 @@ pub(super) struct Directory {
 }
 
 impl Directory {
+    pub(super) fn seconds(&self) -> u32 {
+        self.now
+    }
+
+    pub(super) fn recently_heard(&self, path: Endpoint) -> bool {
+        self.index(path)
+            .and_then(|i| self.last.get(i))
+            .is_some_and(|&at| self.now.wrapping_sub(at) < RETURN_SECONDS)
+    }
     pub(super) const EMPTY: Self = Self {
         paths: [Endpoint {
             route: 0,

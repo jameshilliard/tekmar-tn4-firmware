@@ -52,10 +52,11 @@ struct Device {
     identity: Identity,
     incarnation: u16,
     identity_delay: u8,
-    mode_delay: u16,
+    // A thermostat rechecks heating mode; a setpoint controller rechecks its
+    // application. The latter never exposes a thermostat mode.
+    profile_delay: u16,
     mode_evidence: air::ModeEvidence,
     sensor_delay: u16,
-    setpoint_setup_delay: u16,
     fan_delay: u8,
     preferences_seeded: bool,
     rh_delay: u8,
@@ -70,10 +71,9 @@ impl Device {
         identity: Identity::EMPTY,
         incarnation: 0,
         identity_delay: 0,
-        mode_delay: 0,
+        profile_delay: 0,
         mode_evidence: air::ModeEvidence::EMPTY,
         sensor_delay: 0,
-        setpoint_setup_delay: 0,
         fan_delay: 0,
         preferences_seeded: false,
         rh_delay: 0,
@@ -84,7 +84,7 @@ impl Device {
     }
     fn cached_mode(&self, now: u32) -> Option<u8> {
         if self.mode_evidence.confirmed()
-            && now.wrapping_sub(self.last_seen) < u32::from(self.mode_delay)
+            && now.wrapping_sub(self.last_seen) < u32::from(self.profile_delay)
         {
             self.live.mode()
         } else {
@@ -371,7 +371,9 @@ impl Inventory {
             row.incarnation = self.incarnation;
             row.invalidate_mode();
             row.live.forget_air_mode_hint();
-            row.mode_delay = 0;
+            if !row.live.is_setpoint_device() {
+                row.profile_delay = 0;
+            }
             row.mode_evidence = air::ModeEvidence::EMPTY;
             row.live.dirty = 0;
             row.address = address;
@@ -449,9 +451,8 @@ impl Inventory {
             // A present row was observed within 150 seconds, including at clock wrap.
             let elapsed = now.wrapping_sub(row.last_seen) as u8;
             row.identity_delay = row.identity_delay.saturating_sub(elapsed);
-            row.mode_delay = row.mode_delay.saturating_sub(u16::from(elapsed));
+            row.profile_delay = row.profile_delay.saturating_sub(u16::from(elapsed));
             row.sensor_delay = row.sensor_delay.saturating_sub(u16::from(elapsed));
-            row.setpoint_setup_delay = row.setpoint_setup_delay.saturating_sub(u16::from(elapsed));
             row.fan_delay = row.fan_delay.saturating_sub(elapsed);
             row.rh_delay = row.rh_delay.saturating_sub(elapsed);
         }
@@ -473,6 +474,9 @@ impl Inventory {
                 mode & codes::setpoint::STATUS_MODE_MASK == codes::setpoint::STATUS_RUNNING
             });
         if setpoint_running || message == message::BLOCK_REPORT && setpoint_configuration(data) {
+            if !row.live.is_setpoint_device() {
+                row.profile_delay = 0;
+            }
             row.live.mark_setpoint_device();
             row.invalidate_mode();
             self.mode_reads
@@ -480,9 +484,10 @@ impl Inventory {
         }
         if message == message::BLOCK_REPORT
             && let [block::SETPOINT_SETUP, 0, mask, values @ ..] = data
+            && row.live.is_setpoint_device()
             && let Some(app) = block_byte(*mask, values, 0)
         {
-            row.setpoint_setup_delay = if Setting::DeviceTarget.block(Some(app)).is_some() {
+            row.profile_delay = if Setting::DeviceTarget.block(Some(app)).is_some() {
                 SETPOINT_SETUP_SECONDS
             } else {
                 0
@@ -530,7 +535,7 @@ impl Inventory {
         {
             changed |= row.live.confirm_mode(mode);
             row.mode_evidence.set_confirmed(row.live.mode().is_some());
-            row.mode_delay = if row.mode_evidence.confirmed() {
+            row.profile_delay = if row.mode_evidence.confirmed() {
                 MODE_REFRESH_SECONDS
             } else {
                 u16::from(PROBE_RETRY_SECONDS)
@@ -548,14 +553,14 @@ impl Inventory {
             row.live.dirty |= changed;
             bus.pending |= 1 << node;
         }
-        if row.setpoint_setup_delay == 0
+        if row.profile_delay == 0
             && (setpoint_running
                 || message == message::BLOCK_REPORT
                     && data.starts_with(&[block::DEVICE_INFO, 0])
                     && row.live.is_setpoint_device())
         {
             bus.reads.queue(node, block::SETPOINT_SETUP);
-            row.setpoint_setup_delay = u16::from(PROBE_RETRY_SECONDS);
+            row.profile_delay = u16::from(PROBE_RETRY_SECONDS);
         }
         if message == message::SLAB_STATUS && row.sensor_delay == 0 {
             bus.reads.queue(node, block::SENSOR_SETUP);
@@ -575,14 +580,14 @@ impl Inventory {
                     bus.reads.queue(node, id);
                 }
             }
-            if row.live.configured(Setting::Mode) && (row.mode_delay == 0 || hint_changed) {
+            if row.live.configured(Setting::Mode) && (row.profile_delay == 0 || hint_changed) {
                 row.invalidate_mode();
                 if row.live.mode().is_some() && hint_changed {
                     bus.reads.mode_changed(node);
                 } else {
                     bus.reads.queue(node, block::HEATING_SETUP);
                 }
-                row.mode_delay = u16::from(PROBE_RETRY_SECONDS);
+                row.profile_delay = u16::from(PROBE_RETRY_SECONDS);
             }
         }
         if message == message::SLAB_STATUS && row.live.missing_target(block::SLAB_SETPOINTS) {

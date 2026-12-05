@@ -1691,7 +1691,7 @@ def run(path, ram, fast=False, *, board, normal_reads=False, client_script=None,
                         if packet == (6, bytes.fromhex("0302f04b540101")):
                             raw_mode = decoder.literal_header = True
                     elif confirming_boot:
-                        assert packet == (6, bytes.fromhex("0401f04b54070005bffe07"))
+                        assert packet == (6, bytes.fromhex("0401f04b54070005bffe0f"))
                         confirming_boot = False
                         incoming.extend(queued)
                     else:
@@ -1730,14 +1730,14 @@ def run(path, ram, fast=False, *, board, normal_reads=False, client_script=None,
         return
     if baud_trial:
         version = bytes.fromhex("048f0100000300")
-        caps = bytes.fromhex("0401f04b54070005bffe07")
+        caps = bytes.fromhex("0401f04b54070005bffe0f")
         mask = bytes.fromhex("040bf04b5401") + bytes(40)
         responses = [(rate, data) for rate, kind, data in baud_packets if kind == 6 and data[0] != 2]
         trace_set = bytes.fromhex("030bf04b5401")
         assert responses == [(313, version), (313, version), (313, trace_set), (16, version),
                              (16, caps), (312, trace_set), (312, mask),
                              (312, bytes.fromhex("0302f04b540101")),
-                             (16, bytes.fromhex("0401f04b54070105bffe07"))], responses
+                             (16, bytes.fromhex("0401f04b54070105bffe0f"))], responses
         assert (16, 1, bytes.fromhex("030502")) in baud_packets
         assert [rate for rate, kind, data in baud_packets if kind == 0xd0 and data[6:-1] == BODY
                 ] == [313, 313, 16], baud_packets
@@ -1758,7 +1758,7 @@ def run(path, ram, fast=False, *, board, normal_reads=False, client_script=None,
                      line_sends, expected_rx_acks - received_rx_acks, list(wire_log))
     assert actual[:4] == [
         (6, bytes.fromhex(x))
-        for x in ("048f0100000300", "0400000000", "0401f04b54070005bffe07")
+        for x in ("048f0100000300", "0400000000", "0401f04b54070005bffe0f")
     ] + [
         (
             6,

@@ -5,7 +5,9 @@ use super::super::panel::Panel;
 use super::super::transmit::{Attempt, LineDriver};
 use super::{CCR, Capture, CaptureInput, INPUTS, IR, TC, TIMERS, next_edge_flags, read, write};
 use core::mem::MaybeUninit;
-use tekmar_tn4_firmware::block_cache::{Cache, Key, Layout, Routes, SLOTS, State, Store, Values};
+use tekmar_tn4_firmware::block_cache::{
+    Cache, Key, Layout, Routes, SLOTS, State, StatusCache, Store, Values,
+};
 use tekmar_tn4_firmware::diagnostics::errors::{ALL_SOURCES, ErrorBook, HostError, LineError};
 use tekmar_tn4_firmware::diagnostics::timing::LinkTiming;
 use tekmar_tn4_firmware::tn4::{ALL_PORTS_MASK, LAST_PORT, MAX_BYTES, PORT_COUNT};
@@ -25,18 +27,28 @@ use tekmar_tn4_firmware::{
     trpc::{AfterDrain, BridgeError, Call, Reply, method, service},
 };
 
-pub struct Receivers {
+pub struct Receivers<'a> {
     _capture: Capture,
-    rx: [Receiver; PORT_COUNT],
+    rx: &'a mut [Receiver; PORT_COUNT],
     rising: [bool; PORT_COUNT],
 }
 
-impl Receivers {
-    pub fn start() -> Self {
+impl<'a> Receivers<'a> {
+    pub fn start(storage: &'a mut MaybeUninit<[Receiver; PORT_COUNT]>) -> Self {
         let capture = Capture::arm();
         let high = INPUTS.map(|input| capture.initial & (1 << input.pin) != 0);
+        // Construct each decoder at its permanent address, not a port-sized
+        // temporary array on the capture task's stack.
+        let slots = storage.as_mut_ptr().cast::<Receiver>();
+        for (p, level) in high.into_iter().enumerate() {
+            // SAFETY: high and the array have exactly PORT_COUNT entries.
+            unsafe {
+                slots.add(p).write(Receiver::starting_at(level));
+            }
+        }
         Self {
-            rx: high.map(Receiver::starting_at),
+            // SAFETY: the loop initialized every element of this exclusive store.
+            rx: unsafe { storage.assume_init_mut() },
             rising: high.map(|level| !level),
             _capture: capture,
         }
@@ -47,7 +59,7 @@ impl Receivers {
         for (port, ((input, rising), rx)) in INPUTS
             .iter()
             .zip(&mut self.rising)
-            .zip(&mut self.rx)
+            .zip(self.rx.iter_mut())
             .enumerate()
         {
             let (timer, ch) = (input.timer, input.channel);
@@ -108,6 +120,7 @@ enum NormalTx {
     Idle,
     Probe(BlockProbe),
     CacheRead,
+    StatusProbe,
     HostOperation,
     #[cfg(feature = "485")]
     StockHost,
@@ -122,7 +135,7 @@ impl NormalTx {
             Self::Setting => trace::SETTING,
             Self::Broadcast(_) => trace::BROADCAST,
             Self::Discovery(_) => trace::DISCOVERY,
-            Self::Probe(_) | Self::CacheRead => trace::PROBE,
+            Self::Probe(_) | Self::CacheRead | Self::StatusProbe => trace::PROBE,
             Self::HostOperation => operation.trace_origin(),
             #[cfg(feature = "485")]
             Self::StockHost => trace::STOCK_HOST,
@@ -194,6 +207,7 @@ fn raw_attempt(
 }
 
 pub(crate) struct BootResources {
+    receivers: &'static mut MaybeUninit<[Receiver; PORT_COUNT]>,
     cache: Cache<'static>,
     inventory: &'static mut Inventory,
     moves: &'static mut heapless::Deque<AddressMove, MOVE_QUEUE_CAPACITY>,
@@ -210,10 +224,14 @@ impl BootResources {
     /// Only the reset entry may call this, once, after initializing all RAM banks.
     pub(crate) unsafe fn from_reset() -> Self {
         use crate::reset_resource;
+        static mut DECODERS: MaybeUninit<[Receiver; PORT_COUNT]> = MaybeUninit::uninit();
         #[unsafe(link_section = ".low_bss")]
         static mut BLOCKS: [Key; SLOTS] = [Key::EMPTY; SLOTS];
         static mut VALUES: Values = Values::EMPTY;
+        #[unsafe(link_section = ".bss.cache_state")]
         static mut ROUTES: Routes = Routes::EMPTY;
+        #[unsafe(link_section = ".bss.cache_state")]
+        static mut STATUS: StatusCache = StatusCache::new();
         #[unsafe(link_section = ".bss.cache_state")]
         static mut LAYOUT: Layout = Layout::EMPTY;
         #[unsafe(link_section = ".bss.cache_state")]
@@ -240,6 +258,7 @@ impl BootResources {
         // These statics have no other access path. Do not assume None is all-zero.
         unsafe {
             Self {
+                receivers: reset_resource(&raw mut DECODERS),
                 cache: Cache {
                     store: Store {
                         keys: reset_resource(&raw mut BLOCKS),
@@ -248,6 +267,7 @@ impl BootResources {
                     },
                     routes: reset_resource(&raw mut ROUTES),
                     state: reset_resource(&raw mut CACHE_STATE),
+                    status: reset_resource(&raw mut STATUS),
                 },
                 inventory: reset_resource(&raw mut INVENTORY),
                 moves: reset_resource(&raw mut MOVES),
@@ -269,6 +289,7 @@ fn receive_gap(cache: &mut Cache, line: &mut NormalLine, port: usize, time: Samp
 
 pub(crate) async fn run(resources: BootResources) -> ! {
     let BootResources {
+        receivers,
         mut cache,
         inventory,
         moves,
@@ -284,7 +305,7 @@ pub(crate) async fn run(resources: BootResources) -> ! {
     let mut uart = super::super::UartRx::default();
     let mut stuck = [false; PORT_COUNT];
     inventory.set_reporting(panel.reporting_at_boot(), 0);
-    let mut bus = Receivers::start();
+    let mut bus = Receivers::start(receivers);
     let mut decoder = Decoder::default();
     #[cfg(feature = "485")]
     let mut stock_queue = tpck::host485::NativeQueue::EMPTY;
@@ -489,6 +510,7 @@ pub(crate) async fn run(resources: BootResources) -> ! {
                     && !inventory.has_reads(p);
                 inventory.command_expire(p, seconds);
                 let cancel = match owner[p] {
+                    NormalTx::StatusProbe => !cache_idle || !cache.status_probe_current(p),
                     NormalTx::CacheRead => !cache_idle || !cache.warm_current(p),
                     NormalTx::Probe(probe) => {
                         foreground
@@ -626,6 +648,21 @@ pub(crate) async fn run(resources: BootResources) -> ! {
                         cache.warm_finished(p, time.millis, None);
                     }
                 }
+                if cache_idle
+                    && sending[p].is_none()
+                    && !response[p].busy()
+                    && may_start
+                    && bus.rx[p].idle()
+                    && cache.warm_quiet(p, time.millis)
+                    && !sending.iter().flatten().any(Attempt::started)
+                    && let Some(req) = cache.next_status_probe(p, time.millis)
+                {
+                    sending[p] =
+                        Attempt::new(&req, INPUTS[p].pin, t, Mode::Normal, errors, time.millis);
+                    if sending[p].is_some() {
+                        owner[p] = NormalTx::StatusProbe;
+                    }
+                }
             }
             // A queued send is still a receiver until it actually drives SOF.
             // Never acknowledge our own transmission. Raw RX ACK is opt-in.
@@ -664,11 +701,14 @@ pub(crate) async fn run(resources: BootResources) -> ! {
             // bit timers. A queued read never blocks a ready line or foreground TX.
             if matches!(
                 owner[p],
-                NormalTx::CacheRead | NormalTx::Discovery(_) | NormalTx::Probe(_)
+                NormalTx::CacheRead
+                    | NormalTx::StatusProbe
+                    | NormalTx::Discovery(_)
+                    | NormalTx::Probe(_)
             ) && sending[p].as_ref().is_some_and(|a| !a.started())
             {
                 may_start &= !sending.iter().flatten().any(Attempt::started);
-                if matches!(owner[p], NormalTx::CacheRead) {
+                if matches!(owner[p], NormalTx::CacheRead | NormalTx::StatusProbe) {
                     may_start &= cache.warm_quiet(p, time.millis);
                 }
             }
@@ -736,6 +776,11 @@ pub(crate) async fn run(resources: BootResources) -> ! {
                         NormalTx::Setting => inventory.command_sent(p, result),
                         NormalTx::Probe(probe) => inventory.probe_sent(probe, time.millis),
                         NormalTx::CacheRead => cache.warm_finished(p, time.millis, Some(result)),
+                        NormalTx::StatusProbe
+                            if matches!(result, Outcome::Ack | Outcome::NoAck) =>
+                        {
+                            cache.status_probe_sent()
+                        }
                         NormalTx::HostOperation => reads[p].sent(result, time.millis),
                         NormalTx::Discovery(probe) => {
                             inventory.line(p).finished(probe, result, seconds)
@@ -929,6 +974,7 @@ pub(crate) async fn run(resources: BootResources) -> ! {
                                             NormalTx::Probe(_)
                                                 | NormalTx::Discovery(_)
                                                 | NormalTx::CacheRead
+                                                | NormalTx::StatusProbe
                                         )
                                         && attempt.as_ref().is_some_and(|a| !a.started())
                                     {
@@ -996,11 +1042,15 @@ pub(crate) async fn run(resources: BootResources) -> ! {
                                     | method::NORMAL_DISCOVER
                                     | method::NORMAL_STATUS_READ
                                     | method::NORMAL_BLOCK_CACHE
+                                    | method::NORMAL_STATUS_CACHE
                                     | method::NORMAL_PRESENCE,
                                     _,
                                     _,
                                 ) if raw => call.error(BridgeError::WrongMode),
                                 (method::NORMAL_BLOCK_CACHE, _, _) => cache.handle(&call),
+                                (method::NORMAL_STATUS_CACHE, _, _) => {
+                                    cache.status.handle(&call, seconds)
+                                }
                                 (method::NORMAL_PRESENCE, _, _) => cache.presence_request(&call),
                                 (
                                     method::NORMAL_BLOCK_READ
@@ -1177,6 +1227,14 @@ pub(crate) async fn run(resources: BootResources) -> ! {
             }
         }
         let raw = mode.raw();
+        if !raw
+            && !reboot
+            && out.can_report()
+            && let Some(r) = cache.status.report()
+            && !out.enqueue(Kind::Control, tpck::TRPC, r.payload())
+        {
+            cache.status.lost();
+        }
         if !raw
             && !reboot
             && out.can_report()

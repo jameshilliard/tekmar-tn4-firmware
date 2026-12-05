@@ -9,7 +9,7 @@ const ADDITIONAL_MELT_TIME: u16 = 0x75;
 const STORM_RUN_TIME: u16 = 0x79;
 const MINUTES_SUPPORT: u8 = 0x03;
 const MODEL_SUPPORT: u8 = 0x1f;
-const MODEL_654: (u32, u16) = (105801, 1226);
+use crate::tn4::snowmelt::MODEL_654;
 const ACCESS_SUPPORT: u8 = 1;
 const UNITS_SUPPORT: u8 = 1 << 1;
 const FAHRENHEIT: u8 = 0;

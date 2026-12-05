@@ -3,10 +3,12 @@ use crate::tn4::{self, NODE_MASK, PORT_COUNT, block, message};
 use crate::trpc::{BridgeError, Call, Reply, method, service};
 mod presence;
 mod routes;
+mod status;
 mod storage;
 mod warm;
 use routes::Endpoint;
 pub use routes::Routes;
+pub use status::StatusCache;
 pub use storage::{Layout, Store, Values};
 
 pub const SLOTS: usize = 512;
@@ -163,6 +165,7 @@ pub struct Cache<'a> {
     pub store: Store<'a>,
     pub routes: &'a mut Routes,
     pub state: &'a mut State,
+    pub status: &'a mut StatusCache,
 }
 
 fn logical(mask: u8, data: &[u8], len: usize) -> [u8; INLINE] {
@@ -219,6 +222,9 @@ impl Cache<'_> {
         }
     }
     fn forget(&mut self, port: u8, address: Option<(u8, u8)>) {
+        self.status.retire(|p| {
+            address.is_none_or(|a| a == (p.subnet, p.node())) && self.routes.includes_port(p, port)
+        });
         // A confirmed alias can retire the currently selected identity on another line.
         for walk in &mut self.state.walks {
             walk.invalidate();
@@ -242,6 +248,7 @@ impl Cache<'_> {
     }
 
     pub fn reset(&mut self) {
+        self.status.clear();
         self.store.clear();
         self.routes.clear();
         self.state.presence.reset();
@@ -256,6 +263,7 @@ impl Cache<'_> {
     }
 
     pub fn gap(&mut self, port: usize, ms: u32) {
+        self.status.gap(port, self.routes);
         let Some(read) = self.state.reads.get_mut(port) else {
             return;
         };
@@ -290,6 +298,8 @@ impl Cache<'_> {
         if !self.routes.confirm(home, via) {
             return;
         }
+        // Samples from routes that were independent until now have no common ordering.
+        self.status.retire(|p| p == via || p == home);
         self.state.presence.merge(home, via);
         let mut removed = 0;
         for i in 0..SLOTS {
@@ -400,6 +410,14 @@ impl Cache<'_> {
         let node = (header >> tn4::NODE_SHIFT) as u8 & NODE_MASK;
         let method = (header >> tn4::MESSAGE_SHIFT) & tn4::MESSAGE_MASK;
         let path = Endpoint::at(port as u8, subnet, node);
+        if !local && status::eligible(method) {
+            self.status.observe(
+                self.routes.resolve(path),
+                method,
+                data,
+                self.state.presence.seconds(),
+            );
+        }
         if !local {
             let walk = self.state.walks.get_mut(port)?;
             walk.peer_at = ms;
@@ -600,6 +618,11 @@ impl Cache<'_> {
                 self.has_value(key, !data.is_empty());
                 return None;
             }
+            if matches!(key.block, [0xc0 | 0xc1 | 0xd0, 0])
+                && (old_mask & 1, old_data.first()) != (mask & 1, data.first())
+            {
+                self.status.readdress_snowmelt(key.endpoint());
+            }
             if trusted && asked && mask == old_mask {
                 let (changed, before, after) = logical_change(old_mask, old_data, mask, data);
                 if changed != 0 {
@@ -742,6 +765,7 @@ mod tests {
             },
             routes: &mut routes,
             state: &mut state,
+            status: &mut StatusCache::new(),
         });
     }
     #[test]
@@ -874,5 +898,6 @@ mod tests {
 
     mod packed;
     mod presence;
+    mod status;
     mod warmup;
 }

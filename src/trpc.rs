@@ -42,11 +42,13 @@ const FEATURE_NORMAL_STAGE_COMMAND: u16 = 1 << 15;
 const FEATURE_NORMAL_SERVICE_FRAME: u32 = 1 << 16;
 const FEATURE_BLOCK_CACHE: u32 = 1 << 17;
 const FEATURE_PRESENCE: u32 = 1 << 18;
+const FEATURE_STATUS_CACHE: u32 = 1 << 19;
 const HEADER_BYTES: usize = 1 + size_of::<u32>();
 const IMAGE_MAGIC: &[u8; 8] = b"TEKMARFW";
 const GIT_REVISION_BYTES: usize = 40;
 const IMAGE_INFO_BYTES: usize = IMAGE_MAGIC.len() + 2 * size_of::<u16>() + GIT_REVISION_BYTES;
-pub const MAX_REPLY_BYTES: usize = HEADER_BYTES + crate::block_cache::MAX_ROW;
+pub const MAX_REPLY_BYTES: usize = HEADER_BYTES + crate::block_cache::StatusCache::MAX_ROW;
+const _: () = assert!(crate::block_cache::StatusCache::MAX_ROW >= crate::block_cache::MAX_ROW);
 const _: () = assert!(crate::block_cache::MAX_ROW >= crate::normal_read::MAX_RESULT);
 const _: () = assert!(crate::normal_read::MAX_RESULT >= crate::diagnostics::CAPTURE_BYTES);
 
@@ -219,7 +221,10 @@ impl<'a> Call<'a> {
                         | FEATURE_LINK_TIMING
                         | FEATURE_NORMAL_STAGE_COMMAND)
                         .to_le_bytes()[1],
-                    (FEATURE_NORMAL_SERVICE_FRAME | FEATURE_BLOCK_CACHE | FEATURE_PRESENCE)
+                    (FEATURE_NORMAL_SERVICE_FRAME
+                        | FEATURE_BLOCK_CACHE
+                        | FEATURE_PRESENCE
+                        | FEATURE_STATUS_CACHE)
                         .to_le_bytes()[2],
                 ],
             ),

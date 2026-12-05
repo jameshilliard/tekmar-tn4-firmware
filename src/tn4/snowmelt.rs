@@ -2,6 +2,7 @@
 
 pub(crate) const REQUEST: u32 = 0x17f;
 pub(crate) const REPORT: u32 = 0x17e;
+pub(crate) const MODEL_654: (u32, u16) = (105801, 1226);
 const ROLE_MASK: u8 = 7;
 const NUMBER_STEP: u8 = ROLE_MASK + 1;
 const ZONE: u8 = 1;
