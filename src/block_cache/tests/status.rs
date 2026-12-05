@@ -127,7 +127,7 @@ fn shared_reporting_orders_multi_key_changes_and_resyncs_superseded_slots() {
 }
 
 #[test]
-fn autonomous_sweep_fills_only_missing_or_stale_configured_keys() {
+fn autonomous_sweep_verifies_fresh_values_and_only_addresses_known_peers() {
     check(|c| {
         // Synthetic complete 654 identity, boiler application, zone 3.
         for b in [
@@ -140,28 +140,32 @@ fn autonomous_sweep_fills_only_missing_or_stale_configured_keys() {
         observe(c, 0, 0x17e, &[25, 2, 0x19, 2, 0, 0x22, 4, 5], 5);
         let expected = Request::new(
             0,
-            &[0x17, 0xf0, 0, 8, 17, 6, 0x1b, 0x23, 0x2d, 0x2a, 0x2e, 0x27],
+            &[
+                0x17, 0xf0, 0, 10, 17, 8, 0x19, 0x22, 0x1b, 0x23, 0x2d, 0x2a, 0x2e, 0x27,
+            ],
         )
         .unwrap();
         let mut found = std::vec::Vec::new();
-        for ms in (5000..25000).step_by(8) {
+        for ms in (5_000..110_000).step_by(8) {
+            c.presence_time(ms / 1000);
+            assert!(c.next_status_probe(1, ms).is_none());
             if let Some(r) = c.next_status_probe(0, ms) {
                 found.push(r);
             }
         }
-        assert_eq!(found, [expected]);
-        observe(
-            c,
-            0,
-            0x17e,
-            &[
-                25, 6, 0x1b, 0, 1, 0x23, 0, 2, 0x2d, 0, 1, 0x2a, 0, 0, 0x2e, 0, 3, 0x27, 0, 0,
-            ],
-            26,
-        );
-        for ms in (100_000..120_000).step_by(8) {
-            assert!(c.next_status_probe(0, ms).is_none());
+        for wire in [
+            &[0x01, 0x10, 0, 0][..],
+            &[0x30, 0x70, 0, 0],
+            &[0x31, 0x70, 0, 0],
+            &[0x32, 0x70, 0, 0],
+            &[0x20, 0, 0, 1, 1],
+            &[0x3f, 0x70, 0, 0],
+            &[0x1f, 0x60, 0, 2, 1, 2],
+        ] {
+            assert!(found.contains(&Request::new(0, wire).unwrap()), "{wire:x?}");
         }
+        assert!(found.contains(&expected));
+        assert_eq!(found.len(), 8);
         c.presence_time(400); // No speculative read of a peer which has gone quiet.
         for ms in (400_000..420_000).step_by(8) {
             assert!(c.next_status_probe(0, ms).is_none());
@@ -180,5 +184,90 @@ fn autonomous_sweep_fills_only_missing_or_stale_configured_keys() {
             found |= c.next_status_probe(0, ms).is_some();
         }
         assert!(found);
+    });
+}
+
+#[test]
+fn independent_block_rotation_checks_trusted_values_without_invalidating_them() {
+    check(|c| {
+        observe(
+            c,
+            1,
+            message::BLOCK_REPORT,
+            &[0, 0, 0x3f, 1, 2, 3, 4, 5, 6],
+            185,
+        );
+        observe(c, 1, message::BLOCK_REPORT, &[0x14, 0, 2, 0, 1], 185);
+        let before = c.state.generation;
+        let mut reads = std::vec::Vec::new();
+        for ms in (185_000..218_000).step_by(8) {
+            c.presence_time(ms / 1000);
+            if let Some(r) = c.next_block_verify(1, ms) {
+                reads.push((ms, r));
+            }
+            assert!(c.next_block_verify(0, ms).is_none());
+        }
+        assert!(reads.len() >= 2);
+        assert!(reads.windows(2).all(|w| w[1].0 - w[0].0 >= 12_000));
+        for block in [0, 0x14] {
+            assert!(reads.iter().any(|(_, r)| {
+                *r == Request::new(1, &[0x2d, 0x70, 0, 11, block, 0, 1, 2, 0, 0, 0, 0, 0, 0, 0])
+                    .unwrap()
+            }));
+        }
+        assert_eq!(c.state.generation, before);
+    });
+}
+
+#[test]
+fn observed_channel_and_extra_snow_keys_are_verified_even_without_a_model_profile() {
+    check(|c| {
+        observe(c, 0, 0x1f5, &[1, 2, 4, 1, 0, 0, 0, 0, 0, 0, 1, 0, 0], 65);
+        observe(c, 0, 0x1f2, &[1, 2, 4, 1, 1, 0], 65);
+        observe(c, 0, 0x17e, &[10, 2, 0x24, 4, 5, 0x22, 5, 5], 65);
+        observe(c, 0, 0x323, &[0, 0, 40, 1, 5, 40], 65);
+        let mut reads = std::vec::Vec::new();
+        for ms in (65_000..105_000).step_by(8) {
+            c.presence_time(ms / 1000);
+            if let Some(req) = c.next_status_probe(0, ms) {
+                reads.push(req);
+            }
+        }
+        for body in [
+            &[0x1f, 0x40, 0, 3, 1, 2, 4][..],
+            &[0x17, 0xf0, 0, 4, 2, 2, 0x24, 0x22],
+            &[0x32, 0x20, 0, 9, 1, 0, 0, 0x40, 0, 4, 0, 0, 0],
+        ] {
+            assert_eq!(
+                reads
+                    .iter()
+                    .filter(|r| **r == Request::new(0, body).unwrap())
+                    .count(),
+                1,
+                "{body:x?}"
+            );
+        }
+    });
+}
+
+#[test]
+fn master_presence_maps_and_empty_heartbeats_survive_pool_compaction() {
+    check(|c| {
+        for (id, body) in [
+            (0x3ff, &[][..]),
+            (0x3ff, &[1]),
+            (0x200, &[1]),
+            (0x200, &[2]),
+            (0x3ff, &[1, 2, 3]),
+            (0x3ff, &[]),
+            (0x32f, &[1, 0, 0]),
+        ] {
+            c.status.observe(Endpoint::at(0, 1, 2), id, body, 3);
+        }
+        let values = rows(c);
+        assert_eq!(values.len(), 3);
+        for end in [&[0xff, 3][..], &[0xff, 3, 1, 2, 3], &[0, 2, 2]] {
+            assert!(values.iter().any(|r| &r[16..] == end));
+        }
     });
 }

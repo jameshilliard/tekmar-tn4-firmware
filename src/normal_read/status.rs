@@ -1,87 +1,18 @@
 //! Read-only native status exchanges. A frame is forwarded in full, not rebuilt.
 use super::{TX_NOT_SENT, TX_PIN_UNAVAILABLE, WINDOW_MS, outcome_byte};
+use crate::tn4::status::{ACCESS_QUERY, IO_DISCOVERY_BYTES, IO_VALUE_BYTES, StatusService as Kind};
 use crate::tn4::{
     self, HEADER_BYTES, NODE_MASK, PAYLOAD_MASK, snowmelt,
     tx::{Outcome, Request},
 };
 use crate::trpc::{Reply, method};
-
+const HUMIDITY_PREFIX: usize = tn4::message::payload_bytes::RH_REPORT_PREFIX;
+const FRAME_EVENT: u8 = 0;
 #[cfg(test)]
 mod tests;
 
 const ANY_PEER: u8 = 0;
 const EXACT_PEER: u8 = 1;
-const ACCESS_QUERY: u8 = 1;
-const IO_DISCOVERY_BYTES: usize = 13;
-const IO_VALUE_BYTES: usize = 6;
-const HUMIDITY_PREFIX: usize = tn4::message::payload_bytes::RH_REPORT_PREFIX;
-const RH_QUERY_SINGLE: usize = 1 + size_of::<u32>();
-const RH_QUERY_DUAL: usize = RH_QUERY_SINGLE + size_of::<u32>();
-const FRAME_EVENT: u8 = 0;
-
-#[derive(Clone, Copy, PartialEq, Eq)]
-#[repr(u16)]
-enum Kind {
-    ZoneSync = 0x011,
-    Snowmelt = snowmelt::REQUEST as u16,
-    IoChannel = 0x1f4,
-    IoDiscovery = 0x1f6,
-    Access = 0x200,
-    Wwsd = 0x307,
-    Clock = 0x317,
-    Humidity = 0x322,
-    Outdoor = 0x327,
-    Master = 0x3f7,
-}
-
-impl Kind {
-    fn from_request(id: u16, args: &[u8]) -> Option<Self> {
-        use Kind::*;
-        [
-            ZoneSync,
-            Snowmelt,
-            IoChannel,
-            IoDiscovery,
-            Access,
-            Wwsd,
-            Clock,
-            Humidity,
-            Outdoor,
-            Master,
-        ]
-        .into_iter()
-        .find(|&k| {
-            k as u16 == id
-                && match (k, args) {
-                    (Snowmelt, [addr, len, keys @ ..]) => {
-                        !keys.is_empty()
-                            && usize::from(*len) == keys.len()
-                            && snowmelt::expected_report_address(*addr, keys).is_some()
-                    }
-                    (Humidity, _) => matches!(args.len(), RH_QUERY_SINGLE | RH_QUERY_DUAL),
-                    (IoChannel, [_, _, _])
-                    | (IoDiscovery, [_, _])
-                    | (Access, [ACCESS_QUERY])
-                    | (ZoneSync | Wwsd | Clock | Outdoor | Master, []) => true,
-                    _ => false,
-                }
-        })
-    }
-    fn report(self) -> u32 {
-        match self {
-            Self::ZoneSync => tn4::message::ZONE_SYNC_ADJUSTMENT,
-            Self::Snowmelt => snowmelt::REPORT,
-            Self::IoChannel => 0x1f3,
-            Self::IoDiscovery => 0x1f5,
-            Self::Access => Self::Access as u32,
-            Self::Wwsd => 0x30f,
-            Self::Clock => tn4::message::REAL_TIME_CLOCK_REPORT,
-            Self::Humidity => tn4::message::RH_REPORT,
-            Self::Outdoor => tn4::message::OUTDOOR_TEMPERATURE_REPORT,
-            Self::Master => tn4::message::MASTER_PRESENT,
-        }
-    }
-}
 
 #[derive(Default)]
 struct Items([u8; 32]); // one bit for each native u8 snow key or I/O channel

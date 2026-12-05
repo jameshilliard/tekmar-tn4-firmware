@@ -116,6 +116,7 @@ pub(super) struct Walk {
     retries: u8,
     last: u32,
     pub(super) peer_at: u32,
+    pub(super) heard_peer: bool,
     delay: u16,
     repair: Repair,
     verifying: bool,
@@ -139,6 +140,7 @@ impl Walk {
         retries: 0,
         last: 0,
         peer_at: 0,
+        heard_peer: false,
         delay: 0,
         repair: Repair {
             since: None,
@@ -311,6 +313,13 @@ impl Cache<'_> {
             .walks
             .get(port)
             .is_some_and(|w| w.pending.is_some() && !w.sent)
+    }
+
+    pub(super) fn background_reply_pending(&self, port: usize, ms: u32) -> bool {
+        self.state
+            .walks
+            .get(port)
+            .is_some_and(|w| w.sent && ms.wrapping_sub(w.last) < u32::from(w.delay))
     }
 
     #[inline(never)]

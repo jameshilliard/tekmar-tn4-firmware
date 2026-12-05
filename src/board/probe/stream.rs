@@ -121,6 +121,7 @@ enum NormalTx {
     Probe(BlockProbe),
     CacheRead,
     StatusProbe,
+    BlockVerify,
     HostOperation,
     #[cfg(feature = "485")]
     StockHost,
@@ -135,7 +136,8 @@ impl NormalTx {
             Self::Setting => trace::SETTING,
             Self::Broadcast(_) => trace::BROADCAST,
             Self::Discovery(_) => trace::DISCOVERY,
-            Self::Probe(_) | Self::CacheRead | Self::StatusProbe => trace::PROBE,
+            Self::Probe(_) | Self::CacheRead => trace::PROBE,
+            Self::StatusProbe | Self::BlockVerify => trace::SWEEP,
             Self::HostOperation => operation.trace_origin(),
             #[cfg(feature = "485")]
             Self::StockHost => trace::STOCK_HOST,
@@ -510,7 +512,9 @@ pub(crate) async fn run(resources: BootResources) -> ! {
                     && !inventory.has_reads(p);
                 inventory.command_expire(p, seconds);
                 let cancel = match owner[p] {
-                    NormalTx::StatusProbe => !cache_idle || !cache.status_probe_current(p),
+                    NormalTx::StatusProbe | NormalTx::BlockVerify => {
+                        !cache_idle || !cache.status_probe_current(p)
+                    }
                     NormalTx::CacheRead => !cache_idle || !cache.warm_current(p),
                     NormalTx::Probe(probe) => {
                         foreground
@@ -655,12 +659,19 @@ pub(crate) async fn run(resources: BootResources) -> ! {
                     && bus.rx[p].idle()
                     && cache.warm_quiet(p, time.millis)
                     && !sending.iter().flatten().any(Attempt::started)
-                    && let Some(req) = cache.next_status_probe(p, time.millis)
+                    && let Some((req, kind)) = cache
+                        .next_status_probe(p, time.millis)
+                        .map(|r| (r, NormalTx::StatusProbe))
+                        .or_else(|| {
+                            cache
+                                .next_block_verify(p, time.millis)
+                                .map(|r| (r, NormalTx::BlockVerify))
+                        })
                 {
                     sending[p] =
                         Attempt::new(&req, INPUTS[p].pin, t, Mode::Normal, errors, time.millis);
                     if sending[p].is_some() {
-                        owner[p] = NormalTx::StatusProbe;
+                        owner[p] = kind;
                     }
                 }
             }
@@ -703,12 +714,16 @@ pub(crate) async fn run(resources: BootResources) -> ! {
                 owner[p],
                 NormalTx::CacheRead
                     | NormalTx::StatusProbe
+                    | NormalTx::BlockVerify
                     | NormalTx::Discovery(_)
                     | NormalTx::Probe(_)
             ) && sending[p].as_ref().is_some_and(|a| !a.started())
             {
                 may_start &= !sending.iter().flatten().any(Attempt::started);
-                if matches!(owner[p], NormalTx::CacheRead | NormalTx::StatusProbe) {
+                if matches!(
+                    owner[p],
+                    NormalTx::CacheRead | NormalTx::StatusProbe | NormalTx::BlockVerify
+                ) {
                     may_start &= cache.warm_quiet(p, time.millis);
                 }
             }
@@ -975,6 +990,7 @@ pub(crate) async fn run(resources: BootResources) -> ! {
                                                 | NormalTx::Discovery(_)
                                                 | NormalTx::CacheRead
                                                 | NormalTx::StatusProbe
+                                                | NormalTx::BlockVerify
                                         )
                                         && attempt.as_ref().is_some_and(|a| !a.started())
                                     {

@@ -199,6 +199,11 @@ def run(path, ram, fast=False, *, board, normal_reads=False, client_script=None,
     master, init = bytes.fromhex("7f700000"), bytes.fromhex("7df00000")
     line_wires = {protected_bits(body) + "0" * tail: body for body in (master, init) for tail in (3, 11)}
     probe_slots = {protected_bits(body) + "00" for body in (master, init)}
+    # Independent class-zero read vectors. These do not count as a stock
+    # discovery retry, and an enqueued scripted host read still gets its reply.
+    sweep_bits = {protected_bits(bytes.fromhex(body)) for body in
+                  ("01100000", "30700000", "31700000", "32700000", "2000000101", "3f700000")}
+    probe_slots.update(bits + "00" for bits in sweep_bits)
     line_sends = [[] for _ in PORTS]
     wire_log = deque(maxlen=12)
     cache_seen = set()
@@ -373,6 +378,7 @@ def run(path, ram, fast=False, *, board, normal_reads=False, client_script=None,
                     ack_seen[p] |= peer_ack[p]
                     compete(p, drive_bits)
                 elif off == 0 and not value & tx and gpio[0] & tx:
+                    client_rx_ready[p] = max(client_rx_ready[p], clock + PEER_TURNAROUND_US)
                     if phase == "timing-miss" and p == TIMING_PORT:
                         assert miss_injected and not miss_released
                         assert drive_bits == ["1", "0"], drive_bits
@@ -409,8 +415,11 @@ def run(path, ram, fast=False, *, board, normal_reads=False, client_script=None,
                     if tail == 3:
                         expected_flags.add((p, drive_start[p] + (len(wire) - 1) * 2500))
                     wire_log.append((drive_start[p], "tx", p, wire[:48], len(wire)))
-                    if phase == "client":
-                        client_rx_ready[p] = max(client_rx_ready[p], clock + PEER_TURNAROUND_US)
+                    if (not raw_mode and wire[:-tail] in sweep_bits and
+                        (not exchange or protected_bits(exchange[0][0]) != wire[:-tail])):
+                        assert phase != "line-cold", "no status sweep without peer evidence"
+                        drive_bits.clear()
+                        continue
                     if not raw_mode and (req := cache_request(wire[:-tail])) is not None:
                         drive_bits.clear()
                         if warmup:
@@ -529,7 +538,7 @@ def run(path, ram, fast=False, *, board, normal_reads=False, client_script=None,
 
     def timer_read(uc, off, size, t):
         nonlocal retry_mode_at
-        nonlocal trace_check_at, connect_at, client_tick, client_done, base_finish_at
+        nonlocal trace_check_at, trace_resume, connect_at, client_tick, client_done, base_finish_at
         nonlocal clock, inventory_at, next_byte, queued_send_at, phase, jump_at, uptime_offset, discovery_end, retry_isp_at, backoff_after
         nonlocal miss_injected
         if off == 8:
@@ -612,8 +621,21 @@ def run(path, ram, fast=False, *, board, normal_reads=False, client_script=None,
                 cpu.mem_write(
                     0xE0014008, struct.pack("<I", (0xFFFF0000 + clock + uptime_offset) & 0xFFFFFFFF)
                 )
-                if phase == "client":
+                if phase in ("client", "outdoor-request"):
                     start_client_replies()
+                if (phase == "trace-burst-wait" and not edges and not any(driven)
+                        and clock >= max(client_rx_ready)):
+                    phase = "trace-burst"
+                    for p in range(len(PORTS)):
+                        end = inject(BODY, p, turnaround=0)
+                        # Start the next peer after the 13 trailer/intermission bits,
+                        # before a waiting gateway can claim the idle line.
+                        end = inject(bytes.fromhex("12300001 ca"), p,
+                                     after=end - (18 - 14) * 2500, turnaround=0)
+                    ordered = sorted(edges)
+                    edges.clear()
+                    edges.extend(ordered)
+                    trace_check_at, trace_resume = end + 10_000, end + 40_000
                 while edges and edges[0][0] <= clock:
                     at, p, high = edges.popleft()
                     external[p] = high
@@ -793,6 +815,9 @@ def run(path, ram, fast=False, *, board, normal_reads=False, client_script=None,
         nonlocal trace_resume, trace_check_at
         nonlocal phase, overlap, raw_mode, raw_ack_mask, uptime_offset, retry_isp_at, base_finish_at
         if kind == 0xd0:
+            if phase == "trace-burst-wait":
+                assert data[0] == 1, ("unexpected trace before synthetic peer burst", data.hex())
+                return
             if phase == "trace-burst":
                 assert data[0] == 0, ("unexpected TX, invalid frame or trace loss", data.hex())
                 burst_traces.append((data[1], data[6:-1]))
@@ -1113,17 +1138,7 @@ def run(path, ram, fast=False, *, board, normal_reads=False, client_script=None,
             elif method == 0x544bf00b:
                 if phase == "trace-burst-arm":
                     assert data[0] == 3 and data[5:] == b"\x1f"
-                    phase = "trace-burst"
-                    for p in range(len(PORTS)):
-                        end = inject(BODY, p)
-                        # Start the next peer after all 13 trailer/intermission
-                        # bits, before a waiting gateway can claim an idle line.
-                        next_sof = end - (18 - 14) * 2500
-                        end = inject(bytes.fromhex("12300001 ca"), p, after=next_sof - 30_000)
-                    ordered = sorted(edges)
-                    edges.clear()
-                    edges.extend(ordered)
-                    trace_check_at, trace_resume = end + 10_000, end + 40_000
+                    phase = "trace-burst-wait"
                 elif phase == "trace-burst":
                     assert data[0] == 3 and data[5:] == b"\0"
                     assert len(burst_traces) == TRACE_BURST
@@ -1348,7 +1363,10 @@ def run(path, ram, fast=False, *, board, normal_reads=False, client_script=None,
                     phase = "outdoor-request"
                     for exchange in exchanges:
                         exchange.append((bytes.fromhex("72f00004 4806 4806"), None))
-                    inject(bytes.fromhex("72700000"), port=3)
+                    # An external master must also wait for an autonomous
+                    # read to leave the line before transmitting its request.
+                    client_rx_ready[3] = clock + PEER_TURNAROUND_US
+                    client_replies[3].append((0, bytes.fromhex("72700000")))
                 else:
                     assert data[5:] in (bytes.fromhex("7206"), bytes.fromhex("6506"))
             elif method == 0x17f and phase == "setback-before-status":

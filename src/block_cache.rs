@@ -410,7 +410,7 @@ impl Cache<'_> {
         let node = (header >> tn4::NODE_SHIFT) as u8 & NODE_MASK;
         let method = (header >> tn4::MESSAGE_SHIFT) & tn4::MESSAGE_MASK;
         let path = Endpoint::at(port as u8, subnet, node);
-        if !local && status::eligible(method) {
+        if !local && method != message::MASTER_PRESENT && status::eligible(method) {
             self.status.observe(
                 self.routes.resolve(path),
                 method,
@@ -421,6 +421,7 @@ impl Cache<'_> {
         if !local {
             let walk = self.state.walks.get_mut(port)?;
             walk.peer_at = ms;
+            walk.heard_peer = true;
             if subnet == 0 && node != 0 {
                 walk.seen_zero();
             } else if node != 0
@@ -502,6 +503,13 @@ impl Cache<'_> {
                     self.forget(home.port(), Some((home.subnet, home.node())));
                 }
                 self.heard(path, false);
+                // A changed map invalidates old routes, not the new map itself.
+                self.status.observe(
+                    self.routes.resolve(path),
+                    method,
+                    data,
+                    self.state.presence.seconds(),
+                );
             }
             (message::BLOCK_REPORT, [lo, hi, mask, body @ ..]) if !local => {
                 let block = u16::from_le_bytes([*lo, *hi]);

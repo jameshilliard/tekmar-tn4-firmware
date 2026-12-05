@@ -5,6 +5,7 @@ pub mod block;
 pub mod message;
 mod response;
 pub(crate) mod snowmelt;
+pub(crate) mod status;
 pub mod tx;
 pub use response::LinkResponse;
 

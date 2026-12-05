@@ -36,8 +36,11 @@ and previously observed rows made suspect are read on the wire. A capture
 gap schedules verification on the affected routes; an observed block write
 schedules verification of that block, never another write. A returning peer
 can revalidate its own rows. A valid empty support mask is data, not a timeout.
-Trusted rows are not periodically reread. A lost change that produces no
-detectable gap, write, return, or later report/read cannot be reconstructed.
+A separate low-priority verification cursor rereads trusted blocks of active
+peers without marking them suspect. It starts after three minutes and spaces
+block verification reads by at least 12 seconds per line. A silent change can
+thus be discovered on a later reply; no read reconstructs intermediate changes
+that returned to the original value.
 New identities, invalidated routes and newly advertised instance bits can
 start another pass for the affected endpoint. UART clients
 need neither start a scan nor remain connected. The read plan is generated

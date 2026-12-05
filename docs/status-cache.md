@@ -8,21 +8,25 @@ Normal directory; returning to Normal starts acquisition again.
 
 | tN4 reports | Retention and initial acquisition |
 | --- | --- |
-| Snowmelt status `17E` | Merge by confirmed source route, zone/sensor role, configured number and key. Never overwrite another key when a peer splits its reply. A confirmed 654 with known application and group has a low-priority `17F` read of the missing application keys. |
-| Humidity `323` | Retain a source's last complete report. A confirmed device reporting an enabled humidity sensor can receive an initial `322` read. |
-| I/O `1F2/1F3` | A change and a read reply for the same source and embedded channel/type share a value. Read only previously observed channels. |
-| Fault `3D7`, tank `173`, DHW `23F`, mixing `34F`, loop/master `3CE/3CF` | Listen only. Keep the complete payload, including an explicit fault clear. Do not fabricate a query or treat silence as a clear. |
+| Zone synchronization, WWSD, clock, outdoor temperature, gateway access, master presence | On each active line, read `011/307/317/327/200/3F7` respectively. The access query requests status only. Empty master presence and a topology map are independent observations. |
+| Snowmelt status `17E` | Read the configured 654 application keys with `17F`, including fresh values. Also verify previously reported keys by their own zone/sensor address in bounded batches. Merge split replies per source, role, configured number and key. |
+| Humidity `323` | Read `322` for a confirmed enabled onboard sensor or an observed reporter with an addressable thermostat node. |
+| I/O `1F2/1F3/1F5` | Read discovery metadata with `1F6` on active identified routes. Read `1F4` for each evidenced endpoint/channel, including those found by discovery. Change and read replies for the same source, channel and type share a value. |
+| Tank, DHW, plant output, mixing, loop/master, faults, setpoint, slab, fan, schedule, demand, air-group, mode-sync and FC status | Listen to complete identifiable reports, including explicit fault clears. There is no verified general read for these values. Requests, commands and timing events are not device readbacks. |
 
 The sweep yields to foreground transactions and block acquisition, skips
 inactive peers, and does not scan unknown addresses or enumerate unknown
-keys. A fresh report suppresses its read; a queryable row that has not
-been heard for five minutes is eligible for refresh. The sweep revisits
-candidates about once a minute on an idle bus; there is no delivery deadline.
+keys. The first sweep leaves one minute for initial line discovery; passive
+acquisition starts immediately. Each line waits at least two seconds between
+status reads and five minutes after finishing its pass. Fresh broadcasts do
+not suppress independent verification. Busy lines and missing replies have
+no delivery deadline. The separate [block walk](block-cache.md) verifies
+retained configuration, including indexed instances.
 An ACK, transmit echo, malformed report or timed-out query does not supply a
 value. In particular, an unavailable snowmelt pump word is not pump-off.
 
-The MCU has 64 snowmelt word slots and 24 other report slots sharing 320
-payload bytes. Capacity misses are counted rather than truncating a report.
+The MCU has 88 shared status slots and 640 pooled payload bytes.
+Capacity misses are counted rather than truncating a report.
 Quiet entries can be reclaimed under pressure after one hour. A known bus
 capture gap marks affected rows suspect until heard again. Confirmed address
 changes retire the affected rows; changing a snowmelt group or application
@@ -54,6 +58,12 @@ the directory generation for a lost final notification. Getting the snapshot
 does not reboot discovery, read the devices or require enabling frame trace.
 
 ## Testing announcements
+
+Normal TX trace origin 7 identifies autonomous verification, not operator reads.
+An observed value changing in a matching read window without a preceding
+matching broadcast is a candidate to investigate. Normal clock progression
+is separate from a change in equipment state. A family without a verified
+read cannot be independently checked by this method.
 
 Bracket passive capture with two identical, explicit, read-only status
 requests. Compare the same physical port, source, role, configured number

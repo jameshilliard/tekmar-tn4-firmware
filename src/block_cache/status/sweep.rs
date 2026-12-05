@@ -1,15 +1,26 @@
-//! Work only from a recent peer, a confirmed configuration, or an observed I/O channel.
-use super::{IO_CHANGE, IO_REPLY, REPORTS};
+//! One candidate per idle work slice. Verification reads are independent of recent broadcasts.
+use super::{
+    CAPACITY, VACANT,
+    reports::{IO_CHANGE, IO_DISCOVERY, IO_REPLY},
+};
 use crate::block_cache::{Cache, Endpoint, Key, SLOTS, TOMBSTONE};
-use crate::tn4::{block, message, snowmelt, tx::Request};
+use crate::inventory::DEVICE_TTL_SECONDS;
+use crate::normal_read::Query;
+use crate::tn4::{
+    message, snowmelt,
+    status::{ACCESS_QUERY, StatusService},
+    tx::Request,
+};
 
-const RETRY_MS: u32 = 60_000;
-const STALE_SECONDS: u32 = 300;
+const VERIFY_MS: u32 = 300_000;
+// Give the two initial 30-second master-discovery windows priority; peer
+// reports are cached immediately, including those heard during discovery.
+const STARTUP_MS: u32 = 60_000;
 const SLOT_MS: u32 = 8;
-const REQUEST_SPACING_MS: u32 = 1000;
+const REQUEST_SPACING_MS: u32 = 2_000;
+const BLOCK_SPACING_MS: u32 = 12_000;
+const BLOCK_START_MS: u32 = 180_000;
 const THERMOSTAT_NODES: u8 = 24;
-const RH_QUERY: u32 = 0x322;
-const IO_READ: u32 = 0x1f4;
 const HUMIDITY_SENSOR_ENABLE: u8 = 0xa8;
 const ZONE_ID: u8 = 0xc0;
 const SENSOR_ID: u8 = 0xc1;
@@ -27,19 +38,37 @@ const PWM: u8 = 0x29;
 const PUMP: u8 = 0x2a;
 const SUPPLY: u8 = 0x2d;
 const SUPPLY_TARGET: u8 = 0x2e;
+const SNOW_BATCH: usize = 8;
+const LINE: [StatusService; 6] = [
+    StatusService::ZoneSync,
+    StatusService::Wwsd,
+    StatusService::Clock,
+    StatusService::Outdoor,
+    StatusService::Access,
+    StatusService::Master,
+];
+const END: usize = LINE.len() + 2 * SLOTS + CAPACITY;
 
 #[derive(Clone, Copy)]
 pub(super) struct Walk {
     cursor: u16,
-    after: u32,
-    block_generation: u32,
+    block_cursor: u16,
+    last: u32,
+    delay: u32,
+    block_last: u32,
+    block_delay: u32,
+    generation: u32,
     status_generation: u32,
 }
 impl Walk {
     pub(super) const EMPTY: Self = Self {
         cursor: 0,
-        after: 0,
-        block_generation: 0,
+        block_cursor: 0,
+        last: 0,
+        delay: 0,
+        block_last: 0,
+        block_delay: 0,
+        generation: 0,
         status_generation: 0,
     };
 }
@@ -64,9 +93,16 @@ impl Cache<'_> {
         body[0] = path.subnet;
         body[1..5].copy_from_slice(&(1u32 << (THERMOSTAT_NODES - node)).to_le_bytes());
         body[5..].copy_from_slice(&(1u32 << node).to_le_bytes());
-        Request::gateway_class_zero(path.port(), RH_QUERY, &body)
+        Request::gateway_class_zero(path.port(), StatusService::Humidity as u32, &body)
     }
-    fn snow_request(&self, path: Endpoint, now: u32) -> Option<Request> {
+    fn snow_profile(&self, path: Endpoint) -> Option<(u8, &'static [u8])> {
+        let [a, b, c, j, k, _] = self.identity(path)?;
+        let identity = Key::identity(path);
+        if (u32::from_le_bytes([a, b, c, 0]), u16::from_le_bytes([j, k])) != snowmelt::MODEL_654
+            || !self.store.trusted(self.entry(identity)?)
+        {
+            return None;
+        }
         let app = self.supported_byte(path, APPLICATION)?;
         let keys: &[u8] = match app {
             0 => &[WATER, SLAB, STATE, TARGET, SUPPLY, PUMP, PWM],
@@ -90,96 +126,213 @@ impl Cache<'_> {
         } else {
             (ZONE_ID, ZONE_ROLE)
         };
-        let number = self.supported_byte(path, id)?;
-        let dest = number.checked_sub(1)?.checked_mul(8)? | role;
-        let address = snowmelt::expected_report_address(dest, keys)?;
-        let mut body = heapless::Vec::<u8, 10>::from_slice(&[dest, 0]).ok()?;
-        for &key in keys {
-            if !self.status.snow.iter().any(|p| {
-                p.sample.path == path
-                    && p.address == address
-                    && p.key == key
-                    && !p.sample.suspect
-                    && now.wrapping_sub(p.sample.seen) < STALE_SECONDS
-            }) {
-                body.push(key).ok()?;
-            }
-        }
-        let n = body.len().checked_sub(2)? as u8;
-        if n == 0 {
+        let dest = self
+            .supported_byte(path, id)?
+            .checked_sub(1)?
+            .checked_mul(8)?
+            | role;
+        Some((snowmelt::expected_report_address(dest, keys)?, keys))
+    }
+    fn snow_probe(port: u8, address: u8, keys: &[u8]) -> Option<Request> {
+        let dest = address.checked_sub(8)?;
+        if keys.is_empty() || snowmelt::expected_report_address(dest, keys) != Some(address) {
             return None;
         }
-        *body.get_mut(1)? = n;
-        Request::gateway_class_zero(path.port(), snowmelt::REQUEST, &body)
+        let mut args =
+            heapless::Vec::<u8, { SNOW_BATCH + 2 }>::from_slice(&[dest, keys.len() as u8]).ok()?;
+        args.extend_from_slice(keys).ok()?;
+        Request::gateway_class_zero(port, StatusService::Snowmelt as u32, &args)
     }
-    fn status_request(&self, port: usize, i: usize, now: u32) -> Option<Request> {
-        if let Some(&key) = self.store.keys.get(i) {
-            let path = key.endpoint();
+    // Measured keys outside the model table are also readable by their observed
+    // role/number. Elect the first slot of each bounded batch, not a query per key.
+    fn observed_snow(&self, i: usize, path: Endpoint, address: u8) -> Option<Request> {
+        let profile = self
+            .snow_profile(path)
+            .filter(|(a, _)| *a == address)
+            .map_or(&[][..], |p| p.1);
+        let mut ordinal = 0;
+        let mut keys = heapless::Vec::<u8, SNOW_BATCH>::new();
+        for (j, s) in self.status.slots.iter().enumerate() {
+            if s.path != path || s.id() != snowmelt::REPORT {
+                continue;
+            }
+            let Some(&[a, 1, k, _, _]) = self.status.payload(j) else {
+                continue;
+            };
+            if a != address || k == u8::MAX || profile.contains(&k) {
+                continue;
+            }
+            if j < i {
+                ordinal += 1;
+                continue;
+            }
+            if keys.is_empty() && (i != j || ordinal % SNOW_BATCH != 0) {
+                return None;
+            }
+            if keys.push(k).is_err() {
+                break;
+            }
+        }
+        Self::snow_probe(path.port(), address, &keys)
+    }
+    fn status_request(&self, port: usize, i: usize) -> Option<Request> {
+        if let Some(&service) = LINE.get(i) {
+            let body: &[u8] = if service == StatusService::Access {
+                &[ACCESS_QUERY]
+            } else {
+                &[]
+            };
+            return Request::gateway_class_zero(port as u8, service as u32, body);
+        }
+        let i = i.checked_sub(LINE.len())?;
+        if i < 2 * SLOTS {
+            let slot = i / 2;
+            let key = *self.store.keys.get(slot)?;
+            let p = key.endpoint();
             if key.route <= TOMBSTONE
-                || key.block != [block::DEVICE_INFO, 0]
-                || usize::from(path.port()) != port
-                || !self.state.presence.recently_heard(path)
-                || !self.store.trusted(i)
+                || key != Key::identity(p)
+                || !self.store.trusted(slot)
+                || usize::from(p.port()) != port
+                || p.node() == 0
+                || !self.state.presence.recently_heard(p)
             {
                 return None;
             }
-            let [a, b, c, j, k, _] = self.identity(path)?;
-            if (u32::from_le_bytes([a, b, c, 0]), u16::from_le_bytes([j, k])) == snowmelt::MODEL_654
-            {
-                return self.snow_request(path, now);
+            if i % 2 == 1 {
+                return Request::gateway_class_zero(
+                    p.port(),
+                    StatusService::IoDiscovery as u32,
+                    &[p.subnet, p.node()],
+                );
             }
-            if self.supported_byte(path, HUMIDITY_SENSOR_ENABLE) == Some(1)
-                && !self
+            if let Some((address, keys)) = self.snow_profile(p) {
+                return Self::snow_probe(p.port(), address, keys);
+            }
+            if self.supported_byte(p, HUMIDITY_SENSOR_ENABLE) == Some(1) {
+                return Self::humidity_request(p);
+            }
+            return None;
+        }
+        let i = i.checked_sub(2 * SLOTS)?;
+        let s = *self.status.slots.get(i)?;
+        let p = s.path;
+        if p == VACANT || usize::from(p.port()) != port || !self.state.presence.recently_heard(p) {
+            return None;
+        }
+        let data = self.status.payload(i)?;
+        match s.id() {
+            snowmelt::REPORT => self.observed_snow(i, p, *data.first()?),
+            IO_REPLY | IO_CHANGE | IO_DISCOVERY => {
+                let channel = data.get(..3)?;
+                // Discovery and value reports can both identify the same channel.
+                if self
                     .status
-                    .reports
+                    .slots
+                    .get(..i)?
                     .iter()
-                    .any(|r| r.sample.path == path && u32::from(r.id) == message::RH_REPORT)
-            {
-                return Self::humidity_request(path);
+                    .enumerate()
+                    .any(|(j, other)| {
+                        other.path == p
+                            && matches!(other.id(), IO_REPLY | IO_CHANGE | IO_DISCOVERY)
+                            && self
+                                .status
+                                .payload(j)
+                                .is_some_and(|b| b.starts_with(channel))
+                    })
+                {
+                    return None;
+                }
+                Request::gateway_class_zero(p.port(), StatusService::IoChannel as u32, channel)
             }
-            return None;
-        }
-        let r = *self.status.reports.get(i.checked_sub(SLOTS)?)?;
-        let path = r.sample.path;
-        if path == super::VACANT
-            || usize::from(path.port()) != port
-            || !self.state.presence.recently_heard(path)
-            || (!r.sample.suspect && now.wrapping_sub(r.sample.seen) < STALE_SECONDS)
-        {
-            return None;
-        }
-        match u32::from(r.id) {
-            IO_REPLY | IO_CHANGE => {
-                Request::gateway_class_zero(path.port(), IO_READ, self.status.payload(r)?.get(..3)?)
+            message::RH_REPORT if self.supported_byte(p, HUMIDITY_SENSOR_ENABLE) != Some(1) => {
+                Self::humidity_request(p)
             }
-            message::RH_REPORT => Self::humidity_request(path),
             _ => None,
         }
     }
-    /// Advance one candidate, never a directory scan, between pin-service rounds.
+    fn line_active(&self, port: usize, ms: u32) -> bool {
+        self.state
+            .walks
+            .get(port)
+            .is_some_and(|w| w.heard_peer && ms.wrapping_sub(w.peer_at) < DEVICE_TTL_SECONDS * 1000)
+            && !self.background_reply_pending(port, ms)
+    }
+    fn stamp_probe(&mut self, port: usize) -> Option<()> {
+        let w = self.status.walks.get_mut(port)?;
+        w.generation = self.state.generation as u32;
+        w.status_generation = self.status.generation as u32;
+        Some(())
+    }
     pub fn next_status_probe(&mut self, port: usize, ms: u32) -> Option<Request> {
         let w = self.status.walks.get_mut(port)?;
-        if (ms.wrapping_sub(w.after) as i32) < 0 {
+        if ms.wrapping_sub(w.last) < if w.delay == 0 { STARTUP_MS } else { w.delay }
+            || (w.block_delay == BLOCK_SPACING_MS
+                && ms.wrapping_sub(w.block_last) < REQUEST_SPACING_MS)
+        {
             return None;
         }
-        let slot = w.cursor;
-        w.cursor += 1;
-        if usize::from(w.cursor) == SLOTS + REPORTS {
-            w.cursor = 0;
-            w.after = ms.wrapping_add(RETRY_MS);
-        } else {
-            w.after = ms.wrapping_add(SLOT_MS);
+        w.last = ms;
+        w.delay = SLOT_MS;
+        if !self.line_active(port, ms) {
+            return None;
         }
-        let req = self.status_request(port, usize::from(slot), self.state.presence.seconds())?;
         let w = self.status.walks.get_mut(port)?;
-        w.after = ms.wrapping_add(REQUEST_SPACING_MS);
-        w.block_generation = self.state.generation as u32;
-        w.status_generation = self.status.generation as u32;
+        let i = usize::from(w.cursor);
+        w.cursor += 1;
+        if usize::from(w.cursor) == END {
+            w.cursor = 0;
+            w.delay = VERIFY_MS;
+        }
+        let req = self.status_request(port, i)?;
+        let w = self.status.walks.get_mut(port)?;
+        w.delay = w.delay.max(REQUEST_SPACING_MS);
+        self.stamp_probe(port)?;
+        Some(req)
+    }
+    pub fn next_block_verify(&mut self, port: usize, ms: u32) -> Option<Request> {
+        let w = self.status.walks.get_mut(port)?;
+        if ms.wrapping_sub(w.block_last)
+            < if w.block_delay == 0 {
+                BLOCK_START_MS
+            } else {
+                w.block_delay
+            }
+            || ms.wrapping_sub(w.last) < REQUEST_SPACING_MS && w.delay == REQUEST_SPACING_MS
+        {
+            return None;
+        }
+        w.block_last = ms;
+        w.block_delay = SLOT_MS;
+        if !self.line_active(port, ms) {
+            return None;
+        }
+        let w = self.status.walks.get_mut(port)?;
+        let i = usize::from(w.block_cursor);
+        w.block_cursor = (w.block_cursor + 1) % SLOTS as u16;
+        let key = *self.store.keys.get(i)?;
+        if key.route <= TOMBSTONE
+            || usize::from(key.port()) != port
+            || key.node() == 0
+            || !self.store.trusted(i)
+            || !self.state.presence.recently_heard(key.endpoint())
+        {
+            return None;
+        }
+        let req = Query::new(
+            key.subnet,
+            1u32 << (key.node() - 1),
+            key.block,
+            u8::MAX,
+            key.instance,
+        )?
+        .background_frame(port as u8)?;
+        self.status.walks.get_mut(port)?.block_delay = BLOCK_SPACING_MS;
+        self.stamp_probe(port)?;
         Some(req)
     }
     pub fn status_probe_current(&self, port: usize) -> bool {
         self.status.walks.get(port).is_some_and(|w| {
-            w.block_generation == self.state.generation as u32
+            w.generation == self.state.generation as u32
                 && w.status_generation == self.status.generation as u32
         })
     }
