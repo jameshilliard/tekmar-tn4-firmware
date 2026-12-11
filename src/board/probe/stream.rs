@@ -400,7 +400,12 @@ pub(crate) async fn run(resources: BootResources) -> ! {
                     );
                 }
                 if frame.flags & capture::EARLY_START == 0 {
-                    if let Some(i) = cache.observe(p, body, time.millis, false)
+                    // An RX on one port can arrive mid-bit on another. Keep
+                    // trace encoding, cache work and inventory dispatch apart.
+                    poll_started(sending, &response, time.millis, &mut timing);
+                    let saved = cache.observe(p, body, time.millis, false);
+                    poll_started(sending, &response, time.millis, &mut timing);
+                    if let Some(i) = saved
                         && cache.state.subscribed
                         && !cache.state.reset_notice
                         && (!out.can_report()

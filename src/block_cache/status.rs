@@ -296,16 +296,24 @@ impl StatusCache {
     }
 
     fn find(&self, path: Endpoint, id: u32, key: u32) -> Option<usize> {
+        let family = kind(id);
         self.slots.iter().position(|&s| {
-            if kind(s.id()) != kind(id) || self.path(s) != path {
+            if s.tag == 0 {
                 return false;
             }
-            if id == snowmelt::REPORT {
-                return self
-                    .snow(s)
-                    .is_some_and(|[a, _, k, ..]| u32::from(u16::from_be_bytes([a, k])) == key);
+            // A single report can contain 20 keys. Reject unrelated inline
+            // keys by tag before fetching the endpoint or rebuilding a row.
+            if let Some(index) = s.group() {
+                return id == snowmelt::REPORT
+                    && s.tag as u8 == key as u8
+                    && self.groups.get(index).is_some_and(|g| {
+                        g.path == path && u32::from(g.address) == key >> KEY_BITS
+                    });
             }
-            self.payload(s).and_then(|p| selector(s.id(), p)) == Some(key)
+            let stored = s.id();
+            kind(stored) == family
+                && self.path(s) == path
+                && self.payload(s).and_then(|p| selector(stored, p)) == Some(key)
         })
     }
 
