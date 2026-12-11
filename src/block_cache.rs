@@ -750,6 +750,12 @@ mod tests {
     use super::*;
     use heapless::Vec;
 
+    fn id(number: u32, j: u16) -> [u8; 9] {
+        let [a, b, c, _] = number.to_le_bytes();
+        let [x, y] = j.to_le_bytes();
+        [0, 0, 0x3f, a, b, c, x, y, 1]
+    }
+
     fn frame(method: u32, node: u8, payload: &[u8]) -> Vec<u8, { tn4::MAX_BYTES }> {
         let header = (method << tn4::MESSAGE_SHIFT)
             | (1 << tn4::SUBNET_SHIFT)

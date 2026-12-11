@@ -18,6 +18,8 @@ const VERIFY_MS: u32 = 300_000;
 const STARTUP_MS: u32 = 60_000;
 const SLOT_MS: u32 = 8;
 const REQUEST_SPACING_MS: u32 = 2_000;
+// A single selection can elicit a whole line of staggered, multi-stage reports.
+const STAGE_REPLY_MS: u32 = 15_000;
 const BLOCK_SPACING_MS: u32 = 12_000;
 const BLOCK_START_MS: u32 = 180_000;
 const THERMOSTAT_NODES: u8 = 24;
@@ -47,7 +49,10 @@ const LINE: [StatusService; 6] = [
     StatusService::Access,
     StatusService::Master,
 ];
-const END: usize = LINE.len() + 2 * SLOTS + CAPACITY;
+const STAGE_START: usize = LINE.len();
+const DEVICE_START: usize = STAGE_START + SLOTS;
+const OBSERVED_START: usize = DEVICE_START + 2 * SLOTS;
+const END: usize = OBSERVED_START + CAPACITY;
 
 #[derive(Clone, Copy)]
 pub(super) struct Walk {
@@ -95,11 +100,44 @@ impl Cache<'_> {
         body[5..].copy_from_slice(&(1u32 << node).to_le_bytes());
         Request::gateway_class_zero(path.port(), StatusService::Humidity as u32, &body)
     }
-    fn snow_profile(&self, path: Endpoint) -> Option<(u8, &'static [u8])> {
+    fn live_identity(&self, port: usize, slot: usize) -> Option<Endpoint> {
+        let key = *self.store.keys.get(slot)?;
+        let p = key.endpoint();
+        (key.route > TOMBSTONE
+            && key == Key::identity(p)
+            && self.store.trusted(slot)
+            && usize::from(p.port()) == port
+            && p.node() != 0
+            && self.state.presence.recently_heard(p))
+        .then_some(p)
+    }
+    fn product_and_j(&self, path: Endpoint) -> Option<(u32, u16)> {
         let [a, b, c, j, k, _] = self.identity(path)?;
-        let identity = Key::identity(path);
-        if (u32::from_le_bytes([a, b, c, 0]), u16::from_le_bytes([j, k])) != snowmelt::MODEL_654
-            || !self.store.trusted(self.entry(identity)?)
+        Some((u32::from_le_bytes([a, b, c, 0]), u16::from_le_bytes([j, k])))
+    }
+    fn stage_refresh(&self, port: usize, slot: usize) -> Option<Request> {
+        let p = self.live_identity(port, slot)?;
+        if p.node() > THERMOSTAT_NODES
+            || self.routes.direct(port).is_some_and(|s| s != p.subnet)
+            || !matches!(
+                self.product_and_j(p)?,
+                (107201, 1234) | (105102, 1222 | 1336)
+            )
+        {
+            return None;
+        }
+        // Only the observed refresh form: subnet, stage and level all zero.
+        // Select one actual thermostat, never an all-nodes mask or an override.
+        let [a, b, c, _] = (1u32 << (p.node() - 1)).to_le_bytes();
+        Request::gateway_class_zero(
+            p.port(),
+            message::STAGE_HEAT_DEMAND_REQUEST,
+            &[0, 0, a, b, c],
+        )
+    }
+    fn snow_profile(&self, path: Endpoint) -> Option<(u8, &'static [u8])> {
+        if self.product_and_j(path)? != snowmelt::MODEL_654
+            || !self.store.trusted(self.entry(Key::identity(path))?)
         {
             return None;
         }
@@ -184,20 +222,12 @@ impl Cache<'_> {
             };
             return Request::gateway_class_zero(port as u8, service as u32, body);
         }
-        let i = i.checked_sub(LINE.len())?;
-        if i < 2 * SLOTS {
-            let slot = i / 2;
-            let key = *self.store.keys.get(slot)?;
-            let p = key.endpoint();
-            if key.route <= TOMBSTONE
-                || key != Key::identity(p)
-                || !self.store.trusted(slot)
-                || usize::from(p.port()) != port
-                || p.node() == 0
-                || !self.state.presence.recently_heard(p)
-            {
-                return None;
-            }
+        if i < DEVICE_START {
+            return self.stage_refresh(port, i.checked_sub(STAGE_START)?);
+        }
+        if i < OBSERVED_START {
+            let i = i - DEVICE_START;
+            let p = self.live_identity(port, i / 2)?;
             if i % 2 == 1 {
                 return Request::gateway_class_zero(
                     p.port(),
@@ -213,7 +243,7 @@ impl Cache<'_> {
             }
             return None;
         }
-        let i = i.checked_sub(2 * SLOTS)?;
+        let i = i - OBSERVED_START;
         let s = *self.status.slots.get(i)?;
         let p = s.path;
         if p == VACANT || usize::from(p.port()) != port || !self.state.presence.recently_heard(p) {
@@ -285,11 +315,26 @@ impl Cache<'_> {
         }
         let req = self.status_request(port, i)?;
         let w = self.status.walks.get_mut(port)?;
-        w.delay = w.delay.max(REQUEST_SPACING_MS);
+        if (STAGE_START..DEVICE_START).contains(&i) {
+            // Skip the remaining candidates even if this attempt is cancelled.
+            w.cursor = DEVICE_START as u16;
+            w.delay = STAGE_REPLY_MS;
+        } else {
+            w.delay = w.delay.max(REQUEST_SPACING_MS);
+        }
         self.stamp_probe(port)?;
         Some(req)
     }
+    pub(in crate::block_cache) fn stage_replies_pending(&self, port: usize, ms: u32) -> bool {
+        self.status
+            .walks
+            .get(port)
+            .is_some_and(|w| w.delay == STAGE_REPLY_MS && ms.wrapping_sub(w.last) < STAGE_REPLY_MS)
+    }
     pub fn next_block_verify(&mut self, port: usize, ms: u32) -> Option<Request> {
+        if self.stage_replies_pending(port, ms) {
+            return None;
+        }
         let w = self.status.walks.get_mut(port)?;
         if ms.wrapping_sub(w.block_last)
             < if w.block_delay == 0 {
@@ -336,7 +381,12 @@ impl Cache<'_> {
                 && w.status_generation == self.status.generation as u32
         })
     }
-    pub fn status_probe_sent(&mut self) {
+    pub fn status_probe_sent(&mut self, port: usize, ms: u32) {
         self.status.probes = self.status.probes.saturating_add(1);
+        if let Some(w) = self.status.walks.get_mut(port)
+            && w.delay == STAGE_REPLY_MS
+        {
+            w.last = ms;
+        }
     }
 }

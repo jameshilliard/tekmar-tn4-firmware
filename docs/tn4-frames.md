@@ -405,6 +405,21 @@ the predicate for interpreting a fourth command byte as motor speed. Preserve
 the whole tail. There is no matching host query in the 483 for an immediate
 plant output or mixing status snapshot; MasterQuery requests topology.
 
+### Stage demand refresh
+
+The observed status refresh is specifically `35F` with subnet zero, stage
+and level zero, and a single set node bit. For example, `00 00 02 00 00`
+selects node 2. It is not an empty request. On a shared line even devices
+outside that selection returned `367`. A 532 reported one stage; a 553
+reported both stages in separate frames. The water subnet in a reply can
+differ from the source subnet. Neither the bitmap nor the first-report bit
+identifies a unique reply. A normal water cycle can also elicit these reports.
+
+A 654 acknowledged the refresh without a stage report. No distinct 402
+response was established. Master status and snowmelt telemetry have their
+own reporting schedules. The [status sweep](status-cache.md) never uses
+purge, override, nonzero levels or cycle-start messages to obtain readings.
+
 ### Snowmelt status keys
 
 The 483 SW 11 `snowmelt_request_for` uses application block D0 to choose

@@ -1,12 +1,6 @@
 use super::*;
 use crate::tn4::tx::{Mode, Outcome, Sender};
 
-fn id(number: u32, j: u16) -> [u8; 9] {
-    let [a, b, c, _] = number.to_le_bytes();
-    let [x, y] = j.to_le_bytes();
-    [0, 0, 0x3f, a, b, c, x, y, 1]
-}
-
 fn offer(c: &mut Cache, p: usize, ms: u32) -> Option<[u8; 11]> {
     if !c.warm_due(p, ms) {
         return None;

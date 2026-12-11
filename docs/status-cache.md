@@ -12,7 +12,8 @@ Normal directory; returning to Normal starts acquisition again.
 | Snowmelt status `17E` | Read the configured 654 application keys with `17F`, including fresh values. Also verify previously reported keys by their own zone/sensor address in bounded batches. Merge split replies per source, role, configured number and key. |
 | Humidity `323` | Read `322` for a confirmed enabled onboard sensor or an observed reporter with an addressable thermostat node. |
 | I/O `1F2/1F3/1F5` | Read discovery metadata with `1F6` on active identified routes. Read `1F4` for each evidenced endpoint/channel, including those found by discovery. Change and read replies for the same source, channel and type share a value. |
-| Tank, DHW, plant output, mixing, loop/master, faults, setpoint, slab, fan, schedule, demand, air-group, mode-sync and FC status | Listen to complete identifiable reports, including explicit fault clears. There is no verified general read for these values. Requests, commands and timing events are not device readbacks. |
+| Stage heat demand `367` | One [zero-level refresh](tn4-frames.md#stage-demand-refresh) per eligible line per pass. Cache each actual report by source, water subnet and stage. |
+| Tank, DHW, plant output, mixing, loop/master, faults, setpoint, slab, fan, schedule, general demand `363`, air-group, mode-sync and FC status | Listen to complete identifiable reports, including explicit fault clears. There is no verified general read for these values. Requests, commands and timing events are not device readbacks. |
 
 The sweep yields to foreground transactions and block acquisition, skips
 inactive peers, and does not scan unknown addresses or enumerate unknown
@@ -22,6 +23,15 @@ status reads and five minutes after finishing its pass. Fresh broadcasts do
 not suppress independent verification. Busy lines and missing replies have
 no delivery deadline. The separate [block walk](block-cache.md) verifies
 retained configuration, including indexed instances.
+
+For stage demand, select one recently heard thermostat at node 1..24 with
+a trusted identity: 532 J1234 or 553 J1222/J1336. Skip indirect paths when
+the line's own subnet is known. One selection can prompt replies from many
+devices. Leave 15 seconds after transmission for that burst before other
+background cache reads on the same line. This does not block foreground
+work or other lines. There is no required reply count: a missing stage
+stays unknown or suspect until its own report arrives.
+
 An ACK, transmit echo, malformed report or timed-out query does not supply a
 value. In particular, an unavailable snowmelt pump word is not pump-off.
 

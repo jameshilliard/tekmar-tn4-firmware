@@ -794,7 +794,7 @@ pub(crate) async fn run(resources: BootResources) -> ! {
                         NormalTx::StatusProbe
                             if matches!(result, Outcome::Ack | Outcome::NoAck) =>
                         {
-                            cache.status_probe_sent()
+                            cache.status_probe_sent(p, time.millis)
                         }
                         NormalTx::HostOperation => reads[p].sent(result, time.millis),
                         NormalTx::Discovery(probe) => {

@@ -1,6 +1,6 @@
 extern crate std;
 use super::*;
-use crate::tn4::tx::Request;
+use crate::tn4::tx::{Mode, Request, Sender};
 
 fn request(c: &mut Cache, cursor: u8) -> Vec<u8, 96> {
     let r = c.status.handle(
@@ -184,6 +184,108 @@ fn autonomous_sweep_verifies_fresh_values_and_only_addresses_known_peers() {
             found |= c.next_status_probe(0, ms).is_some();
         }
         assert!(found);
+    });
+}
+
+#[test]
+fn stage_refresh_uses_one_real_node_on_each_qualified_line() {
+    for (product, j, node, mask) in [
+        (107201, 1234, 1, [1, 0, 0]),
+        (105102, 1222, 10, [0, 2, 0]),
+        (105102, 1336, 24, [0, 0, 128]),
+    ] {
+        check(|c| {
+            c.presence_time(60);
+            c.observe(0, &frame(0x2e7, node, &id(product, j)), 60000, false);
+            for other in [5, 8] {
+                c.observe(1, &frame(0x2e7, other, &id(107201, 1234)), 60000, false);
+            }
+            // No previous stage reports are required. Even a fresh one must
+            // not suppress independent verification of the rest of the line.
+            c.observe(1, &frame(0x367, 5, &[1, 8, 0]), 60001, false);
+            let mut count = [0; 2];
+            for ms in (60_000..130_000).step_by(8) {
+                c.presence_time(ms / 1000);
+                for (p, n) in count.iter_mut().enumerate() {
+                    if let Some(r) = c.next_status_probe(p, ms) {
+                        let tx = Sender::new(&r, 0, Mode::Normal);
+                        if tx.body().starts_with(&[0x35, 0xf0]) {
+                            assert_eq!(&tx.body()[..6], &[0x35, 0xf0, 0, 5, 0, 0]);
+                            if p == 0 {
+                                assert_eq!(tx.body()[6..], mask);
+                            } else {
+                                assert!(matches!(&tx.body()[6..], [16, 0, 0] | [128, 0, 0]));
+                            }
+                            *n += 1;
+                        }
+                    }
+                }
+            }
+            assert_eq!(count, [1, 1]);
+        });
+    }
+}
+
+#[test]
+fn no_stage_refresh_for_unknown_stale_or_indirect_devices() {
+    check(|c| {
+        c.presence_time(60);
+        for (node, product, j) in [
+            (1, 105801, 1226), // 654
+            (2, 107201, 1336), // mismatched product and J
+            (3, 105102, 0),
+            (25, 107201, 1234),
+            (31, 104103, 1206), // 402
+        ] {
+            c.observe(0, &frame(0x2e7, node, &id(product, j)), 60000, false);
+        }
+        observe(c, 1, 0x2e7, &id(107201, 1234), 60);
+        c.gap(1, 60001);
+        observe(c, 2, 0x2e7, &id(105102, 1336), 60);
+        c.routes.master(2, 2, &[1, 2]); // The stored subnet (1) isn't direct.
+        for ms in (60_000..120_000).step_by(8) {
+            c.presence_time(ms / 1000);
+            for p in 0..3 {
+                if let Some(r) = c.next_status_probe(p, ms) {
+                    let tx = Sender::new(&r, 0, Mode::Normal);
+                    assert!(!tx.body().starts_with(&[0x35, 0xf0]), "port {p}");
+                }
+            }
+        }
+    });
+}
+
+#[test]
+fn stage_refresh_leaves_room_for_peers_and_only_actual_reports_repair_rows() {
+    check(|c| {
+        observe(c, 0, 0x367, &[1, 8, 0], 175);
+        observe(c, 0, 0x367, &[1, 9, 0], 175);
+        c.gap(0, 176000);
+        observe(c, 0, 0x2e7, &id(105102, 1336), 180);
+        let expected = Request::new(0, &[0x35, 0xf0, 0, 5, 0, 0, 2, 0, 0]).unwrap();
+        let ms = (180_000..205_000)
+            .step_by(8)
+            .find(|&ms| c.next_status_probe(0, ms).as_ref() == Some(&expected))
+            .unwrap();
+        let end = ms + 600;
+        c.status_probe_sent(0, end);
+        assert!(rows(c).iter().all(|r| r[12] == 1));
+        c.observe(0, &frame(0x367, 2, &[1, 0, 0]), end + 800, false);
+        c.observe(0, &frame(0x367, 6, &[1, 0, 0]), end + 1100, false);
+        let list = rows(c);
+        assert_eq!(list.len(), 3);
+        assert_eq!(list.iter().filter(|r| r[12] == 1).count(), 1);
+        for t in (end + 1200..end + 15_000).step_by(8) {
+            assert!(!c.warm_due(0, t));
+            assert!(c.next_status_probe(0, t).is_none());
+            assert!(c.next_block_verify(0, t).is_none());
+        }
+        assert!(c.warm_due(0, end + 15_000));
+        assert!(
+            (end + 15_000..end + 25_000)
+                .step_by(8)
+                .any(|t| c.next_status_probe(0, t).is_some())
+        );
     });
 }
 

@@ -287,6 +287,9 @@ impl Cache<'_> {
     }
 
     pub fn warm_due(&self, port: usize, ms: u32) -> bool {
+        if self.stage_replies_pending(port, ms) {
+            return false;
+        }
         self.state.walks.get(port).is_some_and(|w| {
             (w.left != 0
                 || w.master.is_some()
