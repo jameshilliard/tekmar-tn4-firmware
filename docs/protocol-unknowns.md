@@ -34,10 +34,12 @@ In each trial with an ACK, the ACK confirms only link reception.
 | `36F` flag to `377` | Group-zero members had byte 0 bit 6 clear. No master reply was observed. | Capture an actual member setting the flag and a master in the same nonzero group. Neither a cycle-length request (`33F`) nor a simulated member is a status read. |
 | `17C` to `17B` | An empty `17C` received an ACK on a 654 J1226 line but no valid `17B` was identified. Overlapping discovery, a capture-mode change and invalid frames limit the result. | Verify the payload and the sensor role. Further `17E` frames continued an existing zone batch, not evidence of a sensor reply. |
 
-For known queries, separate [discovery traffic](tn4-frames.md#discovery-and-delayed-status)
-from the requested state. What conditions let a 654 answer `17F` promptly?
-Compare directed and wildcard requests outside initialization bursts,
-recording the last `3DF`, the configured role and the first matching key.
+For known queries, separate discovery traffic from the requested state.
+[654 J1226 timing comparisons](tn4-frames.md#when-to-request-654-status)
+show a strong dependence on the time since the controller's own `3DF`.
+Is the end of its startup batch a better readiness signal than elapsed
+time? Compare identical directed reads around that boundary on other
+revisions, keeping zone and sensor traffic separate.
 For the 402, a read of operating values would need to elicit `3CF`
 independently of its usual cadence, not just `3FF` presence.
 
@@ -50,11 +52,11 @@ independently of its usual cadence, not just `3FF` presence.
 | `1F7` | The 486 emits an empty frame during factory self-test. | Official name, receiver behavior or use outside self-test. An adjacent ID is not evidence. |
 | `179/303/305` | Sequence and mode-sync layouts and named enum values are known. | No expansion for the literal electric sequence `Cond`; unlisted values and enable bits other than bit 0 have no assigned meaning. A sync report is not a thermostat setup readback. |
 | SetpointStatus `22F` | Two measured temperature words, two status bytes and an optional variable-percentage byte are distinguishable. | Application meaning of the second temperature, model-specific interpretation of status bytes, and when the percentage is supplied or unavailable. |
-| RHQuery / RHReport `322/323` | Both 5- and 9-byte queries exist. Report sensor-count, control RH, dew point and target offsets are known. | Which receivers require both selectors; individual report flag bits; sensor status/sentinel meanings and later extension bytes. A zero sensor byte alone does not establish absence. |
+| RHQuery / RHReport `322/323` | Two 553 revisions answered both the short first mask and the dual mask at the tested node number. Report sensor-count, control RH, dew point and target offsets are known. | Which other node numbers or receivers require both selectors; individual report flag bits; sensor status/sentinel meanings and later extension bytes. A zero sensor byte alone does not establish absence. |
 | PlantOutput `24F` | Subtype determines the layout. | 483 masks vs 486 counts for staged boilers/chillers (4/5); direct counts vs bit counts for heat pumps (10/11); packed vs indexed temperature offsets (14/15); body of modulating chiller (7). Preserve the raw stage octets and ambiguous tails. |
 | Snow status `17E/17F` | A scan returns multiple reports keyed by zone/sensor and key ID. | No end marker or advertised key total; unlisted keys, model-specific capabilities and write support for combined applications 5/6. The reported system-pump value zero may mean off or unavailable; another convention uses `FFFF` for off and one for on. A labeled model/revision observation would resolve applicability. |
 | NetworkError `3D7` | Code, descriptor and source are separate. | Sources reverse cooling-device inlet/outlet labels for fault codes `89/8A`; not every priority, descriptor or fault-specific flag is defined. Confirm with a labeled device diagnostic before assigning a channel. |
-| Native I/O `1F2..1F6` | Discovery and reports distinguish channel type, direction and raw value. | Engineering scales for voltage/current channels and model-specific channel use. A payload endpoint is not necessarily the header source. |
+| I/O `1F2..1F6` | A 532 and two 553 revisions reported matching labels. A 553 J1336 type 5 channel matched the assigned sensor's block word at one observed value. | Compare changing samples with independent measurements before generalizing the sensor scale. Voltage/current scales and model-specific channel use remain open. A payload endpoint is not necessarily the header source. |
 | `010/287/33F/357/387/38F` | Field widths are known. | Zone-sync cycle-selector polarity differs between older models; commanded calibration modes, cycle length units and responding roles, mixing motor-speed tail predicate, and network-test time/menu interpretations are not established by the layouts. |
 | Stage demand/purge/override | A [zero-subnet, zero-level refresh](tn4-frames.md#stage-demand-refresh) elicited stage reports from 532 and 553 thermostats, including nodes outside the selection. | Does subnet zero override selection on all receivers? Is a nonzero subnet selective? Which receivers act on other operations, and how do they scale the level? It is not necessarily percent. |
 

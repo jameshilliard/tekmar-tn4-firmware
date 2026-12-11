@@ -69,6 +69,11 @@ value. In particular, an unavailable snowmelt pump word is not pump-off.
 
 The MCU has 88 shared status slots and 640 pooled payload bytes.
 Capacity misses are counted rather than truncating a report.
+Each snowmelt key occupies a slot, including keys first seen in a
+wildcard scan. A single 654 zone scan returned 45 distinct keys.
+In a populated directory the client can receive the full burst while
+the MCU retains only some new keys. Compare the missed counter before
+and after a scan. Use directed reads for the values of interest.
 Quiet entries can be reclaimed under pressure after one hour. A known bus
 capture gap marks affected rows suspect until heard again. Confirmed address
 changes retire the affected rows; changing a snowmelt group or application

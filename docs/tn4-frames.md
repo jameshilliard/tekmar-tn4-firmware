@@ -590,6 +590,43 @@ but no matched report in their ten-second windows in one trial. Retain
 later valid samples by source, role, number and key without retroactively
 marking a timed-out transaction successful.
 
+#### When to request 654 status
+
+On a 654 J1226 the timing of a directed `17F` relative to the controller's
+own `3DF` strongly predicted a prompt `17E`. The following counts are
+**requests**, not distinct devices. Each request was acknowledged on
+the line. The comparison excludes wildcard scans and windows with
+another `17F`, a new `3DF` or an invalid frame in the first 1.5 seconds.
+
+| Time since the last controller `3DF` | First matching part within 1.5 seconds |
+| --- | ---: |
+| Under 30 seconds | 0 of 281 |
+| 30 to 40 seconds | 3 of 9 |
+| Over 40 seconds | 36 of 37 |
+
+For this comparison the first part had to match the controller, role
+and number and contain four requested keys (or all keys if fewer than
+four were requested), in any order. All 36 prompt exchanges in the last
+row delivered every requested key within two seconds. The difference
+held for identical requests: the zone key list
+`19 22 1B 23 29` produced no prompt replies in 56 early attempts and
+complete replies in all three late attempts. Sensor reads showed the
+same pattern. A delayed startup batch can cover the requested keys by
+coincidence.
+
+For example, a two-key request for `1B` and `27` about 26 seconds after
+initialization saw those keys in two different four-key reports about
+six and eight seconds later. The reports followed the ordinary startup
+sequence, including six unrequested keys. The same request on a quiet
+line returned just the two requested keys together in about 0.34 seconds.
+Both observations cover the request, but only the latter distinguishes
+the reply from that startup sequence.
+
+For independent verification, prefer a quiet interval after the startup
+batch. Observe the most recent initialization from that controller, not
+just elapsed gateway uptime. These windows describe one revision, not
+required delays or shorter transaction timeouts.
+
 ### Retaining line announcements
 
 The 483 message registry and receive models distinguish eight useful line
@@ -662,16 +699,31 @@ proof a relay is active. For example, 654 channels 1, 2 and 3 are all
 marked `Mod`; they remain three distinct IDs. The wire label is separate.
 These services provide reads and observations, not a generic I/O write.
 
-A physical 553 returned a six-channel directory: four relay channels and
-two unused channels. Its addressed sensor blocks independently reported
-both external inputs off. This confirms the directory and label layout on
-that model but supplies no sample for interpreting analog or temperature
-I/O words.
+On 532 J1234 and 553 J1222/J1336, `1F6` returned IDs 0..5 labeled
+`w1`, `acc`, `y`, `go`, `s1`, `s2`. The 532 reported all six labels
+even when only first heat was supported in block `1B`. This is not
+evidence for six connected terminals.
+Direct `1F4` reads of channel 0 on 532s returned relay values 0 and 1
+corresponding to first heat output 0 and 100 in [block `1B`](tn4-blocks.md#comparing-blocks-with-air-group-status).
+Neither reading establishes demand. A 402 J1206 did not return a directory
+on either tested loop; an ACK alone does not establish I/O support.
 
-Humidity query 322 carries
-a subnet and four-byte little-endian selector. The 483 calls it
-`node_id`; a BlockRequest bitmap conversion is not established here.
-Keep the selector raw and match 323 by its reporting source.
+One 553 reported four relays and both sensor channels unused, in
+agreement with both external inputs being off in the sensor blocks.
+On a 553 J1336 with external input 2 configured as outdoor, `s2` was
+type 5. Its `1F3` value matched the current word of block `18` read both
+before and after the channel query. A separate `327` got no `32F` in
+ten seconds, although the thermostat advertised outdoor temperature
+periodically. Use the reported sensor assignment and block to interpret
+the sample. This does not establish a scale for every type 5 channel.
+
+**Humidity selectors.** Both 553 J1222 and J1336 answered `322` with
+the short selector (subnet and little-endian u32 with bit `24 - n`
+set, where `n` is the thermostat node) and the dual-selector form
+below. Substituting the second mask (bit `n`) as
+the only selector received a link ACK but no `323` in ten seconds on
+either revision. Only one node number was tested. Match the reporting
+source; do not assume the second mask is redundant for other receivers.
 
 ## Other IDs in the 483 registry
 
