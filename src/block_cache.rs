@@ -410,6 +410,9 @@ impl Cache<'_> {
         let node = (header >> tn4::NODE_SHIFT) as u8 & NODE_MASK;
         let method = (header >> tn4::MESSAGE_SHIFT) & tn4::MESSAGE_MASK;
         let path = Endpoint::at(port as u8, subnet, node);
+        if !local && method == message::NETWORK_INIT_REQUEST && data.is_empty() {
+            self.network_init(self.routes.resolve(path), ms);
+        }
         if !local && method != message::MASTER_PRESENT && status::eligible(method) {
             self.status.observe(
                 self.routes.resolve(path),

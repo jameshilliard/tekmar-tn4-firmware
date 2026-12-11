@@ -541,6 +541,9 @@ pub(crate) async fn run(resources: BootResources) -> ! {
                         if let NormalTx::Probe(probe) = owner[p] {
                             inventory.defer_probe(probe, seconds);
                         }
+                        if matches!(owner[p], NormalTx::StatusProbe) {
+                            cache.status_probe_cancelled(p);
+                        }
                         owner[p] = NormalTx::Idle;
                     }
                 }
@@ -638,40 +641,43 @@ pub(crate) async fn run(resources: BootResources) -> ! {
                 if cache_idle
                     && sending[p].is_none()
                     && !response[p].busy()
-                    && cache.warm_due(p, time.millis)
                     && may_start
                     && bus.rx[p].idle()
                     && !sending.iter().flatten().any(Attempt::started)
-                    && let Some(req) = cache.next_warm(p, time.millis)
                 {
-                    sending[p] =
-                        Attempt::new(&req, INPUTS[p].pin, t, Mode::Normal, errors, time.millis);
-                    if sending[p].is_some() {
-                        owner[p] = NormalTx::CacheRead;
-                    } else {
-                        cache.warm_finished(p, time.millis, None);
-                    }
-                }
-                if cache_idle
-                    && sending[p].is_none()
-                    && !response[p].busy()
-                    && may_start
-                    && bus.rx[p].idle()
-                    && cache.warm_quiet(p, time.millis)
-                    && !sending.iter().flatten().any(Attempt::started)
-                    && let Some((req, kind)) = cache
-                        .next_status_probe(p, time.millis)
+                    // A due status slice can take one turn even during a long
+                    // repair walk. Spacing leaves the other turns for blocks.
+                    let quiet = cache.warm_quiet(p, time.millis);
+                    let next = quiet
+                        .then(|| cache.next_status_probe(p, time.millis))
+                        .flatten()
                         .map(|r| (r, NormalTx::StatusProbe))
                         .or_else(|| {
+                            if !cache.warm_due(p, time.millis) {
+                                return None;
+                            }
+                            cache
+                                .next_warm(p, time.millis)
+                                .map(|r| (r, NormalTx::CacheRead))
+                        })
+                        .or_else(|| {
+                            if !quiet {
+                                return None;
+                            }
                             cache
                                 .next_block_verify(p, time.millis)
                                 .map(|r| (r, NormalTx::BlockVerify))
-                        })
-                {
-                    sending[p] =
-                        Attempt::new(&req, INPUTS[p].pin, t, Mode::Normal, errors, time.millis);
-                    if sending[p].is_some() {
-                        owner[p] = kind;
+                        });
+                    if let Some((req, kind)) = next {
+                        sending[p] =
+                            Attempt::new(&req, INPUTS[p].pin, t, Mode::Normal, errors, time.millis);
+                        if sending[p].is_some() {
+                            owner[p] = kind;
+                        } else if matches!(kind, NormalTx::CacheRead) {
+                            cache.warm_finished(p, time.millis, None);
+                        } else if matches!(kind, NormalTx::StatusProbe) {
+                            cache.status_probe_cancelled(p);
+                        }
                     }
                 }
             }

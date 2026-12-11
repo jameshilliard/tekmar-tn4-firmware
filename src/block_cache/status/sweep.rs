@@ -17,6 +17,10 @@ const VERIFY_MS: u32 = 300_000;
 // reports are cached immediately, including those heard during discovery.
 const STARTUP_MS: u32 = 60_000;
 const SLOT_MS: u32 = 8;
+// Bound work between bus service opportunities. Most identity slots are
+// other blocks, and a busy bus may only offer a few quiet slices a second.
+const IDENTITY_SLICE: usize = 16;
+const SNOW_STARTUP_MS: u32 = 40_000;
 const REQUEST_SPACING_MS: u32 = 2_000;
 // A single selection can elicit a whole line of staggered, multi-stage reports.
 const STAGE_REPLY_MS: u32 = 15_000;
@@ -64,6 +68,11 @@ pub(super) struct Walk {
     block_delay: u32,
     generation: u32,
     status_generation: u32,
+    init_at: u32,
+    initializing: Endpoint,
+    postponed: u16,
+    snow_only: bool,
+    stage_candidate: u16,
 }
 impl Walk {
     pub(super) const EMPTY: Self = Self {
@@ -75,10 +84,40 @@ impl Walk {
         block_delay: 0,
         generation: 0,
         status_generation: 0,
+        init_at: 0,
+        initializing: VACANT,
+        postponed: 0,
+        snow_only: false,
+        stage_candidate: 0,
     };
 }
 
 impl Cache<'_> {
+    pub(in crate::block_cache) fn network_init(&mut self, path: Endpoint, ms: u32) {
+        let port = usize::from(path.port());
+        let Some(w) = self.status.walks.get(port) else {
+            return;
+        };
+        // One startup timer per line. A different peer must not steal an
+        // outstanding retry or shorten a known controller's settling time.
+        if w.initializing != VACANT
+            && w.initializing != path
+            && (w.postponed != 0
+                || w.snow_only
+                || (ms.wrapping_sub(w.init_at) < SNOW_STARTUP_MS
+                    && self.product_and_j(w.initializing) == Some(snowmelt::MODEL_654)))
+        {
+            return;
+        }
+        let Some(w) = self.status.walks.get_mut(port) else {
+            return;
+        };
+        w.init_at = ms;
+        w.initializing = path;
+        // A read still queued at the arbitration boundary must requalify.
+        w.generation = (self.state.generation as u32).wrapping_sub(1);
+    }
+
     fn supported_byte(&self, path: Endpoint, block: u8) -> Option<u8> {
         let key = Key {
             block: [block, 0],
@@ -191,13 +230,13 @@ impl Cache<'_> {
         let mut ordinal = 0;
         let mut keys = heapless::Vec::<u8, SNOW_BATCH>::new();
         for (j, s) in self.status.slots.iter().enumerate() {
-            if s.path != path || s.id() != snowmelt::REPORT {
+            if s.id() != snowmelt::REPORT || self.status.path(*s) != path {
                 continue;
             }
-            let Some(&[a, 1, k, _, _]) = self.status.payload(j) else {
+            let Some([a, 1, k, _, _]) = self.status.snow(*s) else {
                 continue;
             };
-            if a != address || k == u8::MAX || profile.contains(&k) {
+            if a != address || !super::measured_key(k) || profile.contains(&k) {
                 continue;
             }
             if j < i {
@@ -213,7 +252,23 @@ impl Cache<'_> {
         }
         Self::snow_probe(path.port(), address, &keys)
     }
-    fn status_request(&self, port: usize, i: usize) -> Option<Request> {
+    fn snow_ready(&mut self, path: Endpoint, index: usize, ms: u32) -> bool {
+        let Some(w) = self.status.walks.get_mut(usize::from(path.port())) else {
+            return false;
+        };
+        if w.initializing != path {
+            return !w.snow_only;
+        }
+        if ms.wrapping_sub(w.init_at) >= SNOW_STARTUP_MS {
+            return true;
+        }
+        if w.postponed == 0 && !w.snow_only {
+            w.postponed = index as u16;
+        }
+        false
+    }
+    fn status_request(&mut self, port: usize, i: usize, ms: u32) -> Option<Request> {
+        let snow_only = self.status.walks.get(port)?.snow_only;
         if let Some(&service) = LINE.get(i) {
             let body: &[u8] = if service == StatusService::Access {
                 &[ACCESS_QUERY]
@@ -226,9 +281,12 @@ impl Cache<'_> {
             return self.stage_refresh(port, i.checked_sub(STAGE_START)?);
         }
         if i < OBSERVED_START {
-            let i = i - DEVICE_START;
-            let p = self.live_identity(port, i / 2)?;
-            if i % 2 == 1 {
+            let slot = i - DEVICE_START;
+            let p = self.live_identity(port, slot / 2)?;
+            if slot % 2 == 1 {
+                if snow_only {
+                    return None;
+                }
                 return Request::gateway_class_zero(
                     p.port(),
                     StatusService::IoDiscovery as u32,
@@ -236,42 +294,35 @@ impl Cache<'_> {
                 );
             }
             if let Some((address, keys)) = self.snow_profile(p) {
+                if !self.snow_ready(p, i, ms) {
+                    return None;
+                }
                 return Self::snow_probe(p.port(), address, keys);
             }
-            if self.supported_byte(p, HUMIDITY_SENSOR_ENABLE) == Some(1) {
+            if !snow_only && self.supported_byte(p, HUMIDITY_SENSOR_ENABLE) == Some(1) {
                 return Self::humidity_request(p);
             }
             return None;
         }
         let i = i - OBSERVED_START;
         let s = *self.status.slots.get(i)?;
-        let p = s.path;
+        let p = self.status.path(s);
         if p == VACANT || usize::from(p.port()) != port || !self.state.presence.recently_heard(p) {
             return None;
         }
-        let data = self.status.payload(i)?;
+        if let Some([address, _, key, ..]) = self.status.snow(s) {
+            if !super::measured_key(key) || !self.snow_ready(p, i + OBSERVED_START, ms) {
+                return None;
+            }
+            return self.observed_snow(i, p, address);
+        }
+        if snow_only {
+            return None;
+        }
+        let data = self.status.payload(s)?;
         match s.id() {
-            snowmelt::REPORT => self.observed_snow(i, p, *data.first()?),
-            IO_REPLY | IO_CHANGE | IO_DISCOVERY => {
+            IO_REPLY | IO_CHANGE | IO_DISCOVERY if super::active_channel(s.id(), data) => {
                 let channel = data.get(..3)?;
-                // Discovery and value reports can both identify the same channel.
-                if self
-                    .status
-                    .slots
-                    .get(..i)?
-                    .iter()
-                    .enumerate()
-                    .any(|(j, other)| {
-                        other.path == p
-                            && matches!(other.id(), IO_REPLY | IO_CHANGE | IO_DISCOVERY)
-                            && self
-                                .status
-                                .payload(j)
-                                .is_some_and(|b| b.starts_with(channel))
-                    })
-                {
-                    return None;
-                }
                 Request::gateway_class_zero(p.port(), StatusService::IoChannel as u32, channel)
             }
             message::RH_REPORT if self.supported_byte(p, HUMIDITY_SENSOR_ENABLE) != Some(1) => {
@@ -303,33 +354,64 @@ impl Cache<'_> {
         }
         w.last = ms;
         w.delay = SLOT_MS;
+        w.stage_candidate = 0;
         if !self.line_active(port, ms) {
             return None;
         }
-        let w = self.status.walks.get_mut(port)?;
-        let i = usize::from(w.cursor);
-        w.cursor += 1;
-        if usize::from(w.cursor) == END {
-            w.cursor = 0;
-            w.delay = VERIFY_MS;
+        for _ in 0..IDENTITY_SLICE {
+            let i = usize::from(self.status.walks.get(port)?.cursor);
+            let req = self.status_request(port, i, ms);
+            let w = self.status.walks.get_mut(port)?;
+            w.cursor += 1;
+            if usize::from(w.cursor) == END {
+                if w.postponed != 0 {
+                    // Finish other endpoints before one bounded snow-only catch-up.
+                    w.cursor = core::mem::take(&mut w.postponed);
+                    w.snow_only = true;
+                    w.delay = SNOW_STARTUP_MS
+                        .saturating_sub(ms.wrapping_sub(w.init_at))
+                        .max(SLOT_MS);
+                } else {
+                    w.cursor = 0;
+                    w.snow_only = false;
+                    w.initializing = VACANT;
+                    w.delay = VERIFY_MS;
+                }
+            }
+            if let Some(req) = req {
+                if (STAGE_START..DEVICE_START).contains(&i) {
+                    w.stage_candidate = i as u16;
+                    w.cursor = DEVICE_START as u16;
+                    w.delay = STAGE_REPLY_MS;
+                } else {
+                    w.delay = w.delay.max(REQUEST_SPACING_MS);
+                }
+                self.stamp_probe(port)?;
+                return Some(req);
+            }
+            // Never walk multiple variable-cost status rows in a slice.
+            if i >= OBSERVED_START {
+                break;
+            }
         }
-        let req = self.status_request(port, i)?;
-        let w = self.status.walks.get_mut(port)?;
-        if (STAGE_START..DEVICE_START).contains(&i) {
-            // Skip the remaining candidates even if this attempt is cancelled.
-            w.cursor = DEVICE_START as u16;
-            w.delay = STAGE_REPLY_MS;
-        } else {
-            w.delay = w.delay.max(REQUEST_SPACING_MS);
+        None
+    }
+
+    pub fn status_probe_cancelled(&mut self, port: usize) {
+        if let Some(w) = self.status.walks.get_mut(port)
+            && w.stage_candidate != 0
+        {
+            // Never drove SOF. Give the remaining eligible nodes a turn.
+            w.cursor = w.stage_candidate + 1;
+            w.stage_candidate = 0;
+            w.delay = SLOT_MS;
         }
-        self.stamp_probe(port)?;
-        Some(req)
     }
     pub(in crate::block_cache) fn stage_replies_pending(&self, port: usize, ms: u32) -> bool {
         self.status
             .walks
             .get(port)
-            .is_some_and(|w| w.delay == STAGE_REPLY_MS && ms.wrapping_sub(w.last) < STAGE_REPLY_MS)
+            .is_some_and(|w| w.stage_candidate != 0 && ms.wrapping_sub(w.last) < STAGE_REPLY_MS)
     }
     pub fn next_block_verify(&mut self, port: usize, ms: u32) -> Option<Request> {
         if self.stage_replies_pending(port, ms) {
@@ -384,7 +466,7 @@ impl Cache<'_> {
     pub fn status_probe_sent(&mut self, port: usize, ms: u32) {
         self.status.probes = self.status.probes.saturating_add(1);
         if let Some(w) = self.status.walks.get_mut(port)
-            && w.delay == STAGE_REPLY_MS
+            && w.stage_candidate != 0
         {
             w.last = ms;
         }

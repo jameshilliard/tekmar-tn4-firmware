@@ -21,7 +21,44 @@ const LOOP: u32 = 0x3ce;
 const MASTER: u32 = 0x3cf;
 
 pub(super) fn kind(id: u32) -> u32 {
-    if id == IO_CHANGE { IO_REPLY } else { id }
+    match id {
+        IO_CHANGE | IO_DISCOVERY => IO_REPLY,
+        _ => id,
+    }
+}
+
+/// Wire order of the occupancy counters in the Normal status header.
+#[repr(usize)]
+pub(super) enum Family {
+    Snowmelt,
+    Io,
+    Air,
+    Demand,
+    Plant,
+    Line,
+    Other,
+}
+
+pub(super) fn family(id: u32) -> Family {
+    match id {
+        snowmelt::REPORT => Family::Snowmelt,
+        IO_CHANGE | IO_REPLY | IO_DISCOVERY => Family::Io,
+        message::AIR_GROUP_MEMBER_STATUS
+        | message::AIR_GROUP_MASTER_STATUS
+        | message::AIR_GROUP_CONFIG
+        | message::RH_REPORT
+        | MODE_SYNC => Family::Air,
+        STAGE | DEMAND | HEARTBEAT => Family::Demand,
+        TANK | DHW | PLANT_OUTPUT | MIXING_PRESENT | MIXING | LOOP | MASTER => Family::Plant,
+        message::ZONE_SYNC_ADJUSTMENT
+        | message::OUTDOOR_TEMPERATURE_REPORT
+        | message::REAL_TIME_CLOCK_REPORT
+        | message::MASTER_PRESENT
+        | message::NETWORK_ERROR
+        | ACCESS
+        | WWSD => Family::Line,
+        _ => Family::Other,
+    }
 }
 
 pub(in crate::block_cache) fn eligible(id: u32) -> bool {
@@ -70,8 +107,8 @@ pub(super) fn selector(id: u32, data: &[u8]) -> Option<u32> {
     let n = data.len();
     Some(match (id, data) {
         (snowmelt::REPORT, [address, 1, key, _, _]) => u32::from_be_bytes([0, 0, *address, *key]),
-        (IO_CHANGE | IO_REPLY, [s, d, c, t, ..]) if n >= status::IO_VALUE_BYTES => {
-            u32::from_be_bytes([*s, *d, *c, *t])
+        (IO_CHANGE | IO_REPLY, [s, d, c, ..]) if n >= status::IO_VALUE_BYTES => {
+            u32::from_be_bytes([0, *s, *d, *c])
         }
         (IO_DISCOVERY, [s, d, c, ..]) if n >= status::IO_DISCOVERY_BYTES => {
             u32::from_be_bytes([0, *s, *d, *c])

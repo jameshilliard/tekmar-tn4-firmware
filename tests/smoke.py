@@ -203,6 +203,14 @@ def run(path, ram, fast=False, *, board, normal_reads=False, client_script=None,
     # discovery retry, and an enqueued scripted host read still gets its reply.
     sweep_bits = {protected_bits(bytes.fromhex(body)) for body in
                   ("01100000", "30700000", "31700000", "32700000", "2000000101", "3f700000")}
+    # The addressed walk can now reach the cycle-read and snow-inventory
+    # fixtures during foreground exchanges. Only allow those exact routes.
+    addressed_sweeps = {
+        protected_bits(bytes.fromhex("1f600002 0018")): (0, 3),
+        protected_bits(bytes.fromhex("1f600002 2b16")): (4,),
+        protected_bits(bytes.fromhex("17f00003 020122")): (4,),
+    }
+    sweep_bits.update(addressed_sweeps)
     probe_slots.update(bits + "00" for bits in sweep_bits)
     line_sends = [[] for _ in PORTS]
     wire_log = deque(maxlen=12)
@@ -418,6 +426,7 @@ def run(path, ram, fast=False, *, board, normal_reads=False, client_script=None,
                     if (not raw_mode and wire[:-tail] in sweep_bits and
                         (not exchange or protected_bits(exchange[0][0]) != wire[:-tail])):
                         assert phase != "line-cold", "no status sweep without peer evidence"
+                        assert p in addressed_sweeps.get(wire[:-tail], (p,)), (p, phase, wire)
                         drive_bits.clear()
                         continue
                     if not raw_mode and (req := cache_request(wire[:-tail])) is not None:
