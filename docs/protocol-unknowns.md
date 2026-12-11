@@ -21,13 +21,32 @@ A sender or receiver using specific offsets, ideally corroborated by frames
 from an identified model and firmware revision, would establish a layout.
 The [message catalog](tn4-frames.md) distinguishes these from partially decoded messages.
 
+## Unverified status requests
+
+See [listen-only reports](status-cache.md#reports-without-a-verified-read)
+for the complete MCU list. The following leads do not establish new reads.
+In each trial with an ACK, the ACK confirms only link reception.
+
+| Candidate | Observation | Evidence still needed |
+| --- | --- | --- |
+| `301` to `303` | An empty priority-zero `301` on a 553 J1336 line received an ACK but no `303` within 16 seconds. A `36F` was on its ordinary cadence. | Request layout and a responding mode-sync role. The name does not establish an empty payload; `305` is an enable operation. |
+| `390` to `393` or `394` | Targeted and broadcast forms received ACKs on 532 J1234 and 553 J1222/J1336 lines. Neither report appeared within 13 seconds for targeted or 14 seconds for broadcast. | Identify the equipment and match a peer reply, not another copy of `390`. Forwarding, request byte 1 and the delay units remain unresolved. |
+| `36F` flag to `377` | Group-zero members had byte 0 bit 6 clear. No master reply was observed. | Capture an actual member setting the flag and a master in the same nonzero group. Neither a cycle-length request (`33F`) nor a simulated member is a status read. |
+| `17C` to `17B` | An empty `17C` received an ACK on a 654 J1226 line but no valid `17B` was identified. Overlapping discovery, a capture-mode change and invalid frames limit the result. | Verify the payload and the sensor role. Further `17E` frames continued an existing zone batch, not evidence of a sensor reply. |
+
+For known queries, separate [discovery traffic](tn4-frames.md#discovery-and-delayed-status)
+from the requested state. What conditions let a 654 answer `17F` promptly?
+Compare directed and wildcard requests outside initialization bursts,
+recording the last `3DF`, the configured role and the first matching key.
+For the 402, a read of operating values would need to elicit `3CF`
+independently of its usual cadence, not just `3FF` presence.
+
 ## Fields and operations
 
 | Message or block | Established | Still open |
 | --- | --- | --- |
 | Configuration change announcements | Devices can emit unsolicited BlockReports after a local edit. Reads may discover changed sensor and run-time values. | Do all editable configuration fields announce changes on each model? Compare the specific supported slots using the [Normal cache evidence](block-cache.md#testing-announcements) and a loss-free trace; a changed live measurement is not a counterexample. |
 | Operating status announcements | Snowmelt slab-temperature changes can be reported without a query. Other reports cover wet/dry, operating state and outputs. | Which transitions are always announced, at what resolution and delay? Compare independent sweep reads against the preceding [continuous passive capture](status-cache.md#testing-announcements). Listen-only values still require an independent observation; unchanged values and unavailable outputs do not answer this. |
-| Member/master messages `390/393/394` | A targeted or broadcast request appears to select members. A targeted `390` on a 553 line produced a link ACK but neither report in a 12-second observation. | Equipment using these roles, meaning of request byte 1 and units of the delay. Keep listen-only until a response is verified. |
 | `1F7` | The 486 emits an empty frame during factory self-test. | Official name, receiver behavior or use outside self-test. An adjacent ID is not evidence. |
 | `179/303/305` | Sequence and mode-sync layouts and named enum values are known. | No expansion for the literal electric sequence `Cond`; unlisted values and enable bits other than bit 0 have no assigned meaning. A sync report is not a thermostat setup readback. |
 | SetpointStatus `22F` | Two measured temperature words, two status bytes and an optional variable-percentage byte are distinguishable. | Application meaning of the second temperature, model-specific interpretation of status bytes, and when the percentage is supplied or unavailable. |

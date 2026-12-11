@@ -64,8 +64,8 @@ Lengths describe known fields, not a reason to discard extensions.
 | `0x3c7` | RelayStatusHeartbeat | One water subnet byte. |
 | `0x3cf` | MasterStatus | Supply H, return H, then u16 with target [12:0] and heat/cool mode [15:13]. Bytes 6/7: loop and pump percentages. Byte 8: setback [2:0], weather shutdown [3], on max [4], on min [5], output limited [6]. Optional DHW supply H at offset 9. |
 | `0x3d7` | NetworkError | Error code, then instance [5:0] and priority [7:6]. See [network faults](#network-faults). |
-| `0x3df` | NetworkInitRequest | No payload defined. |
-| `0x3f7` | MasterQuery | No payload defined. |
+| `0x3df` | NetworkInitRequest | Empty discovery announcement. [No matched status reply](#discovery-and-delayed-status). |
+| `0x3f7` | MasterQuery | Empty request for `3FF` presence/topology, not `3CF` measurements. |
 
 ### Block reports
 
@@ -86,6 +86,13 @@ are distinct. Keep both, including simultaneous heat/cool indications;
 neither confirms the user's mode selection. A changed operating channel
 can prompt an addressed read of block `0003`. A `2df` setting update is
 also only a request: the device's subsequent `2e7` report is the evidence.
+
+In `36F`, byte 0 bit 6 lets a **member** ask for a **master** report
+(`377`). It does not ask a thermostat to send `36F`. The 483 and 485
+agree on the flag. On 532 J1234 and 553 J1222/J1336 with group zero,
+member reports arrived about once a minute with this bit clear. For a
+room temperature or output reading, use an [addressed block
+read](tn4-blocks.md#comparing-blocks-with-air-group-status) instead.
 
 **Thermostat targets and outputs.** Blocks `0005/0006/0007/0009/A4/A5`
 have separate Wake, Unoccupied, Occupied, Sleep and Away bytes. Block 7
@@ -545,15 +552,43 @@ J1196J copies the two bytes into the little-endian tHA NetworkError word
 
 ### Other read-only queries
 
-The same catalog pairs zone synchronization 011/010, clock 317/31F,
-warm-weather shutdown 307/30F, outdoor temperature 327/32F and master
-presence 3F7/3FF. Each request has an empty payload. A MasterPresent
-header identifies the responding peer even with no payload: J1196J
-dispatches it to the port/subnet handler at `0x597c`, which reads the
-header and no payload bytes. Optional slots list subnets, not temperatures.
-The clock belongs to the reporting peer,
-not the 482. Neither a positive link result nor silence establishes the
-presence, value or absence of the requested service.
+The [status request table](status-cache.md#status-request-coverage)
+pairs each query with its report. Zone synchronization, clock, warm-weather
+shutdown, outdoor temperature and master presence take empty requests.
+The clock belongs to the reporting peer, not the gateway. Neither a
+positive link result nor silence establishes the presence, value or
+absence of the requested service.
+
+### Discovery and delayed status
+
+**MasterQuery (`3F7`) identifies a route.** Use the source in the
+MasterPresent (`3FF`) header even if its payload is empty. Optional slots
+list loop subnets, not temperatures. On a 402 J1206, four direct queries
+returned `3FF` in about 0.2 to 0.35 seconds. MasterStatus (`3CF`) continued
+on its own roughly 16-second cadence. No expedited read of `3CF`, plant
+loop (`3CE`) or plant output (`24F`) was established.
+
+**NetworkInitRequest (`3DF`) has no single reply.** The empty class-1
+discovery frame can precede a series of announcements. On a 553 J1336,
+outdoor temperature, clock, humidity and a block `09` report followed
+within 6 to 12 seconds, but no air-group member report arrived in 21
+seconds. Do not treat that sequence as a list of required replies.
+
+On a 654 J1226, a clock report followed at about 6 seconds and a multipart
+`17E` zone burst began about 31 seconds after discovery. In recorded
+windows with **no** `17F` request, a zone batch starting with key `19`
+appeared 30 to 37 seconds after `3DF` in 88 of 91 windows without another
+initialization, versus 1 of 8 with another `3DF` in the first 30.5 seconds.
+Repeated initialization may postpone the batch. These are observations,
+not a protocol timer: one batch began nearly 38 seconds after the last
+initialization.
+
+Listen across the entire burst and measure from the most recent `3DF`
+on that line. Do not poll with `3DF`. A directed [`17F` read](#snowmelt-status-keys)
+for keys `1B` and `27` and a separate zone scan both received link ACKs
+but no matched report in their ten-second windows in one trial. Retain
+later valid samples by source, role, number and key without retroactively
+marking a timed-out transaction successful.
 
 ### Retaining line announcements
 

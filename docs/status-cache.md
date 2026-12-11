@@ -6,14 +6,46 @@ settings, a history of transitions, or proof of a successful command. An
 absent row means unknown. Raw mode does not run the sweep or maintain this
 Normal directory; returning to Normal starts acquisition again.
 
-| tN4 reports | Retention and initial acquisition |
+## Status request coverage
+
+The directory accepts 33 tN4 report IDs. Ten request/reply pairs support
+both host reads and the MCU sweep. Two more IDs have a different path:
+`1F2` shares its value with a channel read and `367` can be refreshed
+by a line-wide burst. IDs below are hexadecimal, not block numbers.
+
+| tN4 request / report | Retention and acquisition |
 | --- | --- |
-| Zone synchronization, WWSD, clock, outdoor temperature, gateway access, master presence | On each active line, read `011/307/317/327/200/3F7` respectively. The access query requests status only. Empty master presence and a topology map are independent observations. |
-| Snowmelt status `17E` | Read the configured 654 application keys with `17F`, including fresh values. Also verify previously reported keys by their own zone/sensor address in bounded batches. Merge split replies per source, role, configured number and key. |
-| Humidity `323` | Read `322` for a confirmed enabled onboard sensor or an observed reporter with an addressable thermostat node. |
-| I/O `1F2/1F3/1F5` | Read discovery metadata with `1F6` on active identified routes. Read `1F4` for each evidenced endpoint/channel, including those found by discovery. Change and read replies for the same source, channel and type share a value. |
-| Stage heat demand `367` | One [zero-level refresh](tn4-frames.md#stage-demand-refresh) per eligible line per pass. Cache each actual report by source, water subnet and stage. |
-| Tank, DHW, plant output, mixing, loop/master, faults, setpoint, slab, fan, schedule, general demand `363`, air-group, mode-sync and FC status | Listen to complete identifiable reports, including explicit fault clears. There is no verified general read for these values. Requests, commands and timing events are not device readbacks. |
+| `011` / `010`, `307` / `30F`, `317` / `31F`, `327` / `32F` | Zone synchronization, warm-weather shutdown, clock and outdoor temperature respectively, on each active line. |
+| `200` / `200` | Gateway access on each active line. Send the status query byte `01` only. A frame with the query bit set is not a report. |
+| `3F7` / `3FF` | Master presence on each active line. Empty presence and a topology map are independent observations, [not plant readings](tn4-frames.md#discovery-and-delayed-status). |
+| `17F` / `17E` | Read configured 654 application keys, including fresh values. Also verify previously reported keys by their own zone/sensor address in bounded batches. Merge [split replies](tn4-frames.md#snowmelt-status-keys) per source, role, configured number and key. |
+| `322` / `323` | Humidity for a confirmed enabled onboard sensor or an observed reporter with an addressable thermostat node. |
+| `1F6` / `1F5` | I/O discovery metadata on active identified routes. |
+| `1F4` / `1F3` | Read each evidenced I/O endpoint/channel, including those found by discovery. Unsolicited changes (`1F2`) update the same value for that source, endpoint, channel and type. |
+| `35F` / `367` (sweep only) | One [zero-level stage heat demand refresh](tn4-frames.md#stage-demand-refresh) per eligible line per pass. Cache each actual report by source, water subnet and stage. |
+
+### Reports without a verified read
+
+The remaining 21 IDs are listen-only for the MCU. Some individual fields
+have other sources, but none establishes the entire report.
+
+| tN4 report IDs | What to listen for |
+| --- | --- |
+| `173`, `23F`, `24F` | Tank, domestic hot water and plant output status. |
+| `347`, `34F`, `3CE`, `3CF` | Mixing module presence and readings, plant loop and master operating status. |
+| `20F`, `22F`, `25F`, `26F` | Setpoint group enable, setpoint, fan/duct and slab status. A group command is not a read. |
+| `2F7`, `303` | Schedule status and mode synchronization. Stored event times and configured mode do not establish the current phase or synchronized state. |
+| `363`, `3C7` | General demand and relay heartbeat. A stage report is not general demand; a heartbeat is not a relay position. |
+| `36A`, `36F`, `377` | Air-group master configuration, member and master status. [Addressed thermostat readings](tn4-blocks.md#comparing-blocks-with-air-group-status) cover only part of a member report. |
+| `393`, `394` | Apparent member and master status. The responding equipment is unconfirmed. |
+| `3D7` | Network faults, including explicit clears. Silence does not clear a fault. |
+
+See [unverified requests](protocol-unknowns.md#unverified-status-requests)
+for outstanding tests. Neither the spacing of message IDs nor an empty
+payload establishes a read. In particular, do not substitute a command,
+a fabricated peer report or repeated network initialization for a query.
+
+## Sweep and retention
 
 The sweep yields to foreground transactions and block acquisition, skips
 inactive peers, and does not scan unknown addresses or enumerate unknown

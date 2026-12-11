@@ -213,6 +213,25 @@ Read counters only when needed, and do not infer deltas, rollover, or
 active outputs from incomplete or unrelated reports. No filter or sensor
 selection edit is established in the 483 writers.
 
+### Comparing blocks with air-group status
+
+An addressed `2D7` request can read individual measurements without
+waiting for an unsolicited `36F` member report. On 532 J1234 and
+553 J1222/J1336, each comparison used a supported `2E7` field between
+two `36F` reports from the same port and source at most 65 seconds apart.
+
+* **Room temperature:** When both member temperatures agreed, the room
+  average in block `15` matched in 458 of 459 comparisons. The other
+  reading differed by one degH count (0.1 F). The onboard sensor in
+  block `16` is a separate input, not necessarily the room average.
+* **First heat output:** When heat enable, demand and output 1 were
+  stable, the first field of block `1B` was 0 for off or 100 for on
+  in all 525 comparisons. Six had demand on but output off. This does
+  not establish the scale of other output values or channels.
+
+These are separate samples, not an atomic snapshot. Do not infer demand,
+enable, active target or a complete `36F` from these blocks.
+
 ### Weather and equipment operating settings
 
 Blocks `0B`, `0C` and `A9` hold configured warm-weather shutdown,
