@@ -26,6 +26,22 @@ DIP. Both implement the same tHA protocol and software ReportingState
 control. A low reading is not a reliable way to identify the board.
 See the [vendor's lot compatibility notice](https://www.watts.com/our-story/brands/tekmar/482firmware).
 
+## Flash startup
+
+All targets follow the stock 482 reset sequence. Before the first SRAM
+access, and again after connecting the 48 MHz PLL, a stack-free ARM routine
+disables the flash accelerator, sets three fetch clocks and enables full
+acceleration (`MAMCR=0`, `MAMTIM=3`, `MAMCR=2`). The ISP handoff returns
+to the crystal clock and disables acceleration. See
+[UM10139 chapter 3](https://www.nxp.com/docs/en/user-guide/UM10139.pdf#page=20).
+
+The gateway profile is not the LPC2146 silicon revision. NXP lists neither
+MAM erratum for revisions B and C. Early enable addresses MAM.1 on the
+initial silicon, but full mode on that revision and A is subject to the
+code-placement issue MAM.2. Those revisions are not qualified by the ARM
+emulator, which checks access order, not flash timing or silicon faults.
+See [NXP ES_LPC214X](https://www.nxp.com/docs/en/errata/ES_LPC214X.pdf#page=6).
+
 ## Passive probe
 
 Use `uv run --script tools/board.py probe "$PORT"` at 9600 baud. The

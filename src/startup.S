@@ -2,6 +2,12 @@
 .cpu arm7tdmi
 .arm
 
+.equ MAMCR, 0xe01fc000
+.equ MAMTIM, 0xe01fc004
+.equ MAM_DISABLED, 0
+.equ MAM_FULL, 2
+.equ MAM_FETCH_CLOCKS_48MHZ, 3
+
 .section .vectors,"ax",%progbits
 /* Every instruction loads the handler from the corresponding word at +32. */
 .rept 5
@@ -20,6 +26,7 @@
 .type _start,%function
 _start:
     msr cpsr_c, #0xd3          /* Supervisor mode, IRQ and FIQ masked. */
+    bl arm7_enable_mam         /* LPC214x MAM.1: before any SRAM access. */
     ldr sp, =__stack_top
     ldr r0, =__data_load
     ldr r1, =__data_start
@@ -54,6 +61,21 @@ _start:
     bx r1
 .size _start, .-_start
 
+/* UM10139 3.9. No stack or SRAM, including while acceleration is off. */
+.global arm7_enable_mam
+.type arm7_enable_mam,%function
+arm7_enable_mam:
+    ldr r0, =MAMCR
+    ldr r1, =MAMTIM
+    mov r2, #MAM_DISABLED
+    str r2, [r0]
+    mov r2, #MAM_FETCH_CLOCKS_48MHZ
+    str r2, [r1]
+    mov r2, #MAM_FULL
+    str r2, [r0]
+    bx lr
+.size arm7_enable_mam, .-arm7_enable_mam
+
 /* Thumb-1 has no CPSR access. These leaves return to either instruction set. */
 .global arm7_mask_interrupts
 .type arm7_mask_interrupts,%function
@@ -75,6 +97,10 @@ arm7_restore_interrupts:
 .type rom_iap,%function
 rom_iap:
     /* ARMv4T interworking: r0/r1 point to command/result tables. */
+    /* Preserve the original ISP handoff: crystal clock, MAM disabled. */
+    ldr r2, =MAMCR
+    mov r3, #MAM_DISABLED
+    str r3, [r2]
     adr lr, fault_halt
     ldr r2, =0x7ffffff1
     bx r2

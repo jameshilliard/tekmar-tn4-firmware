@@ -346,6 +346,8 @@ def run(image, ram, fast):
         nonlocal done
         assert not rx and stage == "isp" and reply(EXT + 5, b"", True)
         assert uc.mem_read(uc.reg_read(UC_ARM_REG_R0), 4) == struct.pack("<I", 57)
+        assert uc.mem_read(0xE01FC080, 4) == bytes(4)  # PLL disconnected
+        assert uc.mem_read(0xE01FC000, 4) == bytes(4)  # MAM disabled for ISP
         assert (dlm << 8 | dll) == (16 if fast else 313)
         assert not direction and not timers[0][4] and not timers[1][4]
         done = True

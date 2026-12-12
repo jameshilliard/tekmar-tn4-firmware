@@ -1744,6 +1744,7 @@ def run(path, ram, fast=False, *, board, normal_reads=False, client_script=None,
         assert struct.unpack("<I", uc.mem_read(0xE01FC0C4, 4))[0] & (1 << 31)
         assert uc.mem_read(uc.reg_read(UC_ARM_REG_R0), 4) == struct.pack("<I", 57)
         assert uc.mem_read(0xE01FC080, 4) == bytes(4)
+        assert uc.mem_read(0xE01FC000, 4) == bytes(4)  # MAM disabled for ISP
         assert gpio[0] == saved_p07 and not gpio[0x20]
         assert all(not t[4] and not t[0x28] for t in timers)
         entered = True

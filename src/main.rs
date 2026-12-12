@@ -16,8 +16,6 @@ mod board {
     pub mod probe;
     mod transmit;
 
-    const MAMCR: usize = 0xe01f_c000;
-    const MAMTIM: usize = 0xe01f_c004;
     const PLL0CON: usize = 0xe01f_c080;
     const PLL0CFG: usize = 0xe01f_c084;
     const PLL0STAT: usize = 0xe01f_c088;
@@ -33,7 +31,6 @@ mod board {
     const PLL_MULTIPLIER: u32 = lpc2146::PCLK_HZ / CRYSTAL_HZ;
     const PLL_PSEL_DIV2: u32 = 1 << 5;
     const PLL_FEED_SEQUENCE: [u32; 2] = [0xaa, 0x55];
-    const MAM_FETCH_CLOCKS: u32 = 3;
     const APB_SAME_AS_CPU: u32 = 1;
     const UART0_POWER: u32 = 1 << 3;
     const UART0_PIN_MASK: u32 = 0xf;
@@ -61,12 +58,15 @@ mod board {
         while read(uart0::LSR) & uart0::TEMT == 0 {}
         pll_control(0);
         // UART autobaud at 187500 needs more than the crystal alone (UM10139 10.3.13).
-        write(MAMCR, 0);
-        write(MAMTIM, MAM_FETCH_CLOCKS);
         write(PLL0CFG, PLL_PSEL_DIV2 | (PLL_MULTIPLIER - 1));
         pll_control(PLL_ENABLE);
         while read(PLL0STAT) & PLL_LOCKED == 0 {}
         pll_control(PLL_ENABLE | PLL_CONNECT);
+        unsafe extern "C" {
+            fn arm7_enable_mam();
+        }
+        // Repeat the reset sequence at 48 MHz with IRQ/FIQ still masked.
+        unsafe { arm7_enable_mam() }
         write(APBDIV, APB_SAME_AS_CPU);
         write(PCONP, read(PCONP) | UART0_POWER);
         write(
