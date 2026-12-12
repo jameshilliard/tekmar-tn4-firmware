@@ -17,8 +17,8 @@ heapless = { version = "0.9", features = ["portable-atomic-critical-section"] }
 [target.'cfg(target_os = "none")'.dependencies]
 sha2 = { version = "0.11", default-features = false }
 critical-section = { version = "1", features = ["restore-state-u32"] }
-embassy-executor = { git = "https://github.com/embassy-rs/embassy", rev = "73d6f6c376d01e350e3270d75c46a6d636356905", features = ["portable-atomic", "platform-spin", "executor-thread"] }
-embassy-futures = { git = "https://github.com/embassy-rs/embassy", rev = "73d6f6c376d01e350e3270d75c46a6d636356905" }
+embassy-executor = { git = "https://github.com/embassy-rs/embassy", rev = "7a3c622616fd2d33cbc8e17520dd759746aebd47", features = ["portable-atomic", "platform-spin", "executor-thread"] }
+embassy-futures = { git = "https://github.com/embassy-rs/embassy", rev = "7a3c622616fd2d33cbc8e17520dd759746aebd47" }
 
 [[bin]]
 name = "tekmar-tn4-firmware"

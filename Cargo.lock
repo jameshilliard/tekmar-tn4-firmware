@@ -98,7 +98,7 @@ dependencies = [
 [[package]]
 name = "embassy-executor"
 version = "0.10.0"
-source = "git+https://github.com/embassy-rs/embassy?rev=73d6f6c376d01e350e3270d75c46a6d636356905#73d6f6c376d01e350e3270d75c46a6d636356905"
+source = "git+https://github.com/embassy-rs/embassy?rev=7a3c622616fd2d33cbc8e17520dd759746aebd47#7a3c622616fd2d33cbc8e17520dd759746aebd47"
 dependencies = [
  "cordyceps",
  "critical-section",
@@ -112,7 +112,7 @@ dependencies = [
 [[package]]
 name = "embassy-executor-macros"
 version = "0.8.0"
-source = "git+https://github.com/embassy-rs/embassy?rev=73d6f6c376d01e350e3270d75c46a6d636356905#73d6f6c376d01e350e3270d75c46a6d636356905"
+source = "git+https://github.com/embassy-rs/embassy?rev=7a3c622616fd2d33cbc8e17520dd759746aebd47#7a3c622616fd2d33cbc8e17520dd759746aebd47"
 dependencies = [
  "proc-macro2",
  "quote",
@@ -122,7 +122,7 @@ dependencies = [
 [[package]]
 name = "embassy-executor-timer-queue"
 version = "0.1.1"
-source = "git+https://github.com/embassy-rs/embassy?rev=73d6f6c376d01e350e3270d75c46a6d636356905#73d6f6c376d01e350e3270d75c46a6d636356905"
+source = "git+https://github.com/embassy-rs/embassy?rev=7a3c622616fd2d33cbc8e17520dd759746aebd47#7a3c622616fd2d33cbc8e17520dd759746aebd47"
 dependencies = [
  "unitrait",
 ]
@@ -130,7 +130,7 @@ dependencies = [
 [[package]]
 name = "embassy-futures"
 version = "0.1.2"
-source = "git+https://github.com/embassy-rs/embassy?rev=73d6f6c376d01e350e3270d75c46a6d636356905#73d6f6c376d01e350e3270d75c46a6d636356905"
+source = "git+https://github.com/embassy-rs/embassy?rev=7a3c622616fd2d33cbc8e17520dd759746aebd47#7a3c622616fd2d33cbc8e17520dd759746aebd47"
 
 [[package]]
 name = "find-msvc-tools"
