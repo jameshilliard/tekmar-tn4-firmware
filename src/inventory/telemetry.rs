@@ -109,14 +109,13 @@ pub(super) struct Telemetry {
     events: u8,
     setback: u8,
     mode: u8,
-    reported_mode: Option<u8>,
+    reported_mode: u8,
     air_mode_hint: AirModeHint,
     air_slots: [[u8; setback::SLOT_COUNT]; 2],
     targets: [[u8; 2]; 4],
     rh_targets: [u8; 2],
     device_target: [u8; 3], // selector and little-endian degH from the same status
-    pub(super) attributes: u16,
-    floor: Floor,
+    flags: u16,
     pub(super) dirty: u16,
 }
 
@@ -146,13 +145,43 @@ impl Telemetry {
     const RH_MIN: u16 = 64;
     const SETPOINT_DEVICE: u16 = 128;
     const FLOOR_SENSOR: u16 = 256;
+    // Only the low nine bits are tRPC attributes. The remaining bits hold
+    // local observations; all 256 mode octets remain representable.
+    const ATTRIBUTES: u16 = (1 << 9) - 1;
+    const SENSORS_REPORTED: u16 = 1 << 9;
+    const MODE_REPORTED: u16 = 1 << 10;
+    const PREFERENCES_SEEDED: u16 = 1 << 11;
+
+    pub(super) fn attributes(&self) -> u16 {
+        self.flags & Self::ATTRIBUTES
+    }
+
+    fn floor(&self) -> Floor {
+        if self.flags & Self::FLOOR_ONLY != 0 {
+            Floor::Only
+        } else if self.flags & Self::FLOOR_SENSOR != 0 {
+            Floor::Mixed
+        } else if self.flags & Self::SENSORS_REPORTED != 0 {
+            Floor::Absent
+        } else {
+            Floor::Unknown
+        }
+    }
+
+    pub(super) fn mark_preferences_seeded(&mut self) {
+        self.flags |= Self::PREFERENCES_SEEDED;
+    }
+
+    pub(super) fn preferences_seeded(&self) -> bool {
+        self.flags & Self::PREFERENCES_SEEDED != 0
+    }
 
     pub(super) fn mark_setpoint_device(&mut self) {
-        self.attributes |= Self::SETPOINT_DEVICE;
+        self.flags |= Self::SETPOINT_DEVICE;
         self.dirty &= !(Field::Mode.mask() | Field::Heat.mask() | Field::Cool.mask());
     }
     pub(super) fn is_setpoint_device(&self) -> bool {
-        self.attributes & Self::SETPOINT_DEVICE != 0
+        self.flags & Self::SETPOINT_DEVICE != 0
     }
     pub(super) fn mode(&self) -> Option<u8> {
         (self.mode != UNAVAILABLE).then_some(self.mode)
@@ -168,14 +197,13 @@ impl Telemetry {
         events: 0,
         setback: 0,
         mode: 0,
-        reported_mode: None,
+        reported_mode: 0,
         air_mode_hint: AirModeHint::EMPTY,
         air_slots: [[0; setback::SLOT_COUNT]; 2],
         targets: [[0; 2]; 4],
         rh_targets: [0; 2],
         device_target: [0; 3],
-        attributes: 0,
-        floor: Floor::Unknown,
+        flags: 0,
         dirty: 0,
     };
     pub(super) const UNKNOWN: Self = Self {
@@ -216,18 +244,18 @@ impl Telemetry {
         } else {
             Floor::Mixed
         };
-        let changed = self.floor != next;
-        self.attributes &= !(Self::FLOOR_ONLY | Self::FLOOR_SENSOR);
-        self.floor = next;
-        if self.floor == Floor::Only {
-            self.attributes &= !(Self::HEAT | Self::COOL);
-            self.attributes |= Self::FLOOR_ONLY;
+        let changed = self.floor() != next;
+        self.flags &= !(Self::FLOOR_ONLY | Self::FLOOR_SENSOR);
+        self.flags |= Self::SENSORS_REPORTED;
+        if next == Floor::Only {
+            self.flags &= !(Self::HEAT | Self::COOL);
+            self.flags |= Self::FLOOR_ONLY;
             self.dirty &= !(Field::Heat.mask() | Field::Cool.mask());
         }
-        if !self.configured(Setting::Slab) {
+        if next == Floor::Absent {
             self.dirty &= !Field::SlabTarget.mask();
         } else {
-            self.attributes |= Self::FLOOR_SENSOR;
+            self.flags |= Self::FLOOR_SENSOR;
         }
         Some(if changed {
             Field::Temperature.mask() | Field::Floor.mask()
@@ -240,17 +268,17 @@ impl Telemetry {
         match setting {
             Setting::DeviceTarget => self.is_setpoint_device(),
             Setting::Mode => !self.is_setpoint_device(),
-            Setting::Slab => matches!(self.floor, Floor::Only | Floor::Mixed),
+            Setting::Slab => self.flags & Self::FLOOR_SENSOR != 0,
             Setting::Heat | Setting::Cool => {
-                !self.is_setpoint_device() && self.floor != Floor::Only
+                !self.is_setpoint_device() && self.floor() != Floor::Only
             }
-            Setting::HumidityMin => self.attributes & Self::RH_MIN != 0,
-            Setting::HumidityMax => self.attributes & Self::RH_MAX != 0,
+            Setting::HumidityMin => self.flags & Self::RH_MIN != 0,
+            Setting::HumidityMax => self.flags & Self::RH_MAX != 0,
             _ => true,
         }
     }
     pub(super) fn has_rh(&self) -> bool {
-        self.attributes & Self::RH_SOURCE != 0
+        self.flags & Self::RH_SOURCE != 0
     }
     fn refreshable(&self, id: u8) -> bool {
         let attributes = match id {
@@ -260,17 +288,17 @@ impl Telemetry {
             block::FAN_PERCENT => Self::FAN,
             _ => return false,
         };
-        self.attributes & attributes != 0
+        self.flags & attributes != 0
     }
     pub(super) fn forget_air_mode_hint(&mut self) {
         self.air_mode_hint = AirModeHint::EMPTY;
     }
     pub(super) fn forget_mode_report(&mut self) {
-        self.reported_mode = None;
+        self.flags &= !Self::MODE_REPORTED;
     }
     pub(super) fn confirm_mode(&mut self, mode: u8) -> u16 {
         self.mode = mode;
-        if self.reported_mode == Some(mode) {
+        if self.flags & Self::MODE_REPORTED != 0 && self.reported_mode == mode {
             self.dirty &= !Field::Mode.mask();
             0
         } else {
@@ -321,7 +349,7 @@ impl Telemetry {
                     && *mask & setback::ALL_SLOTS != 0
                     && block_byte(*mask, values, mask.trailing_zeros() as usize).is_some()
                 {
-                    self.attributes |= Self::FAN;
+                    self.flags |= Self::FAN;
                 }
                 let (idx, field, setting) = match *block {
                     block::HEAT_SETPOINTS => (HEAT_REPORT, Field::Heat, Setting::Heat),
@@ -349,7 +377,7 @@ impl Telemetry {
                 field.mask()
             }
             block::HUMIDITY_SETUP if self.has_rh() => {
-                self.attributes &= !(Self::RH_MIN | Self::RH_MAX);
+                self.flags &= !(Self::RH_MIN | Self::RH_MAX);
                 for (i, (f, bit)) in [
                     (Field::HumidityMin, Self::RH_MIN),
                     (Field::HumidityMax, Self::RH_MAX),
@@ -358,7 +386,7 @@ impl Telemetry {
                 .enumerate()
                 {
                     if block_byte(*mask, values, i).is_some_and(|v| v != 0 && v != UNAVAILABLE) {
-                        self.attributes |= bit;
+                        self.flags |= bit;
                     } else {
                         self.rh_targets[i] = UNAVAILABLE;
                         self.dirty &= !f.mask();
@@ -368,7 +396,7 @@ impl Telemetry {
             }
             block::HUMIDIFY_TARGETS | block::DEHUMIDIFY_TARGETS => {
                 let i = usize::from(*block - block::HUMIDIFY_TARGETS);
-                if self.attributes & [Self::RH_MIN, Self::RH_MAX][i] == 0 {
+                if self.flags & [Self::RH_MIN, Self::RH_MAX][i] == 0 {
                     return 0;
                 }
                 let Some(value) = block_byte(*mask, values, 0) else {
@@ -388,12 +416,12 @@ impl Telemetry {
         self.demand = air.demand;
         self.setback = air.setback;
         let mut fields = Field::Temperature.mask() | Field::Demand.mask() | Field::Setback.mask();
-        if self.floor == Floor::Only {
+        if self.floor() == Floor::Only {
             return (fields, hint_changed);
         }
-        self.attributes |= Self::HEAT;
+        self.flags |= Self::HEAT;
         if air.cool_capable {
-            self.attributes |= Self::COOL;
+            self.flags |= Self::COOL;
         }
         if self.is_setpoint_device() {
             return (fields, hint_changed);
@@ -418,7 +446,7 @@ impl Telemetry {
         ] {
             if self.mode == mode::OFF
                 || self.mode == excluded_mode
-                || self.attributes & attribute == 0
+                || self.flags & attribute == 0
             {
                 self.dirty &= !field.mask();
                 continue;
@@ -462,7 +490,7 @@ impl Telemetry {
                 fields
             }
             (message::RH_REPORT, &[_, _, control_rh, ..]) => {
-                self.attributes |= Self::RH_SOURCE;
+                self.flags |= Self::RH_SOURCE;
                 self.humidity = control_rh;
                 Humidity.mask()
             }
@@ -477,7 +505,7 @@ impl Telemetry {
                     }
             }
             (message::FAN_DUCT_STATUS, _) => {
-                self.attributes |= Self::FAN;
+                self.flags |= Self::FAN;
                 0
             }
             (message::SLAB_STATUS, &[status, raw_target, lo, hi, ..]) => {
@@ -493,7 +521,7 @@ impl Telemetry {
                     0
                 };
                 target
-                    | match self.floor {
+                    | match self.floor() {
                         Floor::Only => {
                             Field::Attributes.mask() | Temperature.mask() | Field::Floor.mask()
                         }
@@ -507,10 +535,10 @@ impl Telemetry {
 
     fn value(&self, field: Field) -> u16 {
         match field {
-            Field::Attributes => self.attributes,
-            Field::Temperature if self.floor == Floor::Only => self.slab,
+            Field::Attributes => self.attributes(),
+            Field::Temperature if self.floor() == Floor::Only => self.slab,
             Field::Temperature => self.air,
-            Field::Floor if matches!(self.floor, Floor::Only | Floor::Mixed) => self.slab,
+            Field::Floor if self.configured(Setting::Slab) => self.slab,
             Field::Floor => u16::MAX,
             Field::Demand => self.demand.into(),
             Field::Humidity => self.humidity.into(),
@@ -542,7 +570,8 @@ impl Telemetry {
     }
     pub(super) fn report(&mut self, address: u16) -> Option<Reply> {
         let field = if self.dirty & Field::Mode.mask() != 0 {
-            self.reported_mode = Some(self.mode);
+            self.reported_mode = self.mode;
+            self.flags |= Self::MODE_REPORTED;
             Field::Mode
         } else {
             *Field::ALL.get(self.dirty.trailing_zeros() as usize)?

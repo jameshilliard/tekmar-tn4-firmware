@@ -10,16 +10,16 @@ const Z_RADIX: u32 = 100;
 
 #[derive(Clone, Copy, Default)]
 pub(super) struct Identity {
-    product: u32,
-    j: u16,
+    product: [u8; 3],
+    j: [u8; 2],
     z: u8,
     known: u8,
 }
 
 impl Identity {
     pub(super) const EMPTY: Self = Self {
-        product: 0,
-        j: 0,
+        product: [0; 3],
+        j: [0; 2],
         z: 0,
         known: 0,
     };
@@ -28,12 +28,12 @@ impl Identity {
         let get = |i| block_byte(mask, values, i);
         let mut id = Self::EMPTY;
         if let (Some(lo), Some(mid), Some(hi)) = (get(0), get(1), get(2)) {
-            id.product = u32::from_le_bytes([lo, mid, hi, 0]);
+            id.product = [lo, mid, hi];
             id.known |= HAS_PRODUCT;
         }
         if let (Some(lo), Some(hi)) = (get(3), get(4)) {
-            id.j = u16::from_le_bytes([lo, hi]);
-            if id.j == 0 {
+            id.j = [lo, hi];
+            if id.j == [0; 2] {
                 return None; // The 483 rejects the entire block, not just the J number.
             }
             id.known |= HAS_J;
@@ -74,10 +74,11 @@ impl Identity {
             return UNKNOWN;
         }
         // The 537 exception requires an explicitly reported zero, not a missing product.
-        if self.product == 0 && self.j == 1161 {
+        let [lo, mid, hi] = self.product;
+        if self.product == [0; 3] && u16::from_le_bytes(self.j) == 1161 {
             100102
         } else {
-            self.product
+            u32::from_le_bytes([lo, mid, hi, 0])
         }
     }
 
@@ -86,12 +87,12 @@ impl Identity {
             return UNKNOWN;
         }
         // SW 11 Block.fixup_device_identification, limited to documented product/J pairs.
-        let j = match (self.product(), self.j.swap_bytes()) {
+        let j = match (self.product(), u16::from_be_bytes(self.j)) {
             (99301 | 15041281 | 10599181, 1118) => 1118, // 541
             (99302 | 15106817 | 10599181, 1116) => 1116, // 542
             (101101 | 3006346, 1141) => 1141,            // 161
             (101102 | 3071882, 1142) => 1142,            // 162
-            _ => self.j,
+            _ => u16::from_le_bytes(self.j),
         };
         u32::from(j) * Z_RADIX + u32::from(self.z)
     }

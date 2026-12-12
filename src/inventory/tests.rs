@@ -4,6 +4,30 @@ mod mode_requests;
 mod read_scheduler;
 
 #[test]
+fn compact_observations_preserve_wire_values_and_unknowns() {
+    assert!(size_of::<Device>() <= 64);
+    let id = Identity::read(0x3f, &[0xab, 0xcd, 0xef, 0x34, 0x12, 7]).unwrap();
+    assert_eq!(id.product(), 0xefcdab);
+    assert_eq!(id.version(), 0x1234 * 100 + 7);
+
+    let mut live = Telemetry::UNKNOWN;
+    live.mark_preferences_seeded();
+    assert_ne!(live.sensor_setup(1, &[0]), Some(0)); // unknown -> absent
+    assert_eq!(live.sensor_setup(1, &[0]), Some(0));
+    for mode in [0, u8::MAX] {
+        live.dirty = live.confirm_mode(mode);
+        assert!(live.report(1).is_some());
+        assert_eq!(live.confirm_mode(mode), 0);
+        assert_eq!(live.attributes(), 0);
+        live.forget_mode_report();
+        assert_eq!(live.confirm_mode(mode), Field::Mode.mask());
+    }
+    live.sensor_setup(1, &[2]);
+    assert_eq!(live.attributes(), 0x104); // floor sensor, floor-only
+    assert!(live.preferences_seeded());
+}
+
+#[test]
 fn short_setpoint_status_does_not_panic_or_classify_a_device() {
     let mut inv = Inventory::new();
     for body in [&[][..], &[0][..]] {

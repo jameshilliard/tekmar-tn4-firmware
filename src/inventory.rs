@@ -58,7 +58,6 @@ struct Device {
     mode_evidence: air::ModeEvidence,
     sensor_delay: u16,
     fan_delay: u8,
-    preferences_seeded: bool,
     rh_delay: u8,
     live: Telemetry,
 }
@@ -75,7 +74,6 @@ impl Device {
         mode_evidence: air::ModeEvidence::EMPTY,
         sensor_delay: 0,
         fan_delay: 0,
-        preferences_seeded: false,
         rh_delay: 0,
         live: Telemetry::EMPTY,
     };
@@ -459,13 +457,13 @@ impl Inventory {
         row.address = address;
         row.subnet = subnet;
         row.last_seen = now;
-        let previous_attributes = row.live.attributes;
+        let previous_attributes = row.live.attributes();
         if message == message::BLOCK_REPORT
             && let [id, 0, _, ..] = data
         {
             bus.reads.reported(node, *id);
             if *id == block::DEVICE_PREFERENCES {
-                row.preferences_seeded = true;
+                row.live.mark_preferences_seeded();
                 bus.reads.discard(node, *id);
             }
         }
@@ -546,7 +544,7 @@ impl Inventory {
         if !self.setbacks {
             changed &= !Field::Setback.mask();
         }
-        if row.live.attributes != previous_attributes {
+        if row.live.attributes() != previous_attributes {
             changed |= Field::Attributes.mask();
         }
         if self.reporting && changed != 0 {
@@ -571,9 +569,9 @@ impl Inventory {
             row.identity_delay = PROBE_RETRY_SECONDS;
         }
         if let Some(hint_changed) = air_hint_changed {
-            if !row.preferences_seeded {
+            if !row.live.preferences_seeded() {
                 bus.reads.queue(node, block::DEVICE_PREFERENCES);
-                row.preferences_seeded = true;
+                row.live.mark_preferences_seeded();
             }
             for id in [block::HEAT_SETPOINTS, block::COOL_SETPOINTS] {
                 if row.live.missing_target(id) {
