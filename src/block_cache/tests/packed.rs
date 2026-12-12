@@ -50,12 +50,13 @@ fn late_map_recovers_a_full_cache_without_a_repeat_identity() {
         }
         assert_eq!(usize::from(c.state.used), SLOTS);
         assert_eq!(c.routes.groups(), 0);
-        assert!(c.state.missed > 0);
+        assert_eq!(c.state.missed, 0);
+        assert!(c.state.reset_notice);
 
         peer(c, 1, 0x22, 31, message::MASTER_PRESENT, LOOPS);
         settle(c); // No identity, setting or other frame after the recovered map.
         assert_eq!(c.routes.groups(), 1);
-        assert_eq!(usize::from(c.state.used), SLOTS / 2);
+        assert!((SLOTS / 2..=usize::from(count) + 1).contains(&usize::from(c.state.used)));
         peer(c, 1, 0x22, 31, message::MASTER_PRESENT, LOOPS);
         assert!(!c.routes_pending());
         let misses = c.state.missed;
@@ -189,28 +190,26 @@ fn hundreds_of_short_values_round_trip_without_disturbing_stable_slots() {
 }
 
 #[test]
-fn exhausted_value_pool_retires_only_an_unstoreable_replacement_and_recovers() {
+fn exhausted_value_pool_reclaims_a_neighbor_and_preserves_the_replacement_slot() {
     check(|c| {
         let mut data = [0x55; 63];
         data[1..3].copy_from_slice(&[1, 0xff]);
         // Leave less than one full-sized value free.
         for id in 0..(crate::device_pool::BYTES - crate::device_pool::ROW) / 60 {
-            data[0] = id as u8;
+            data[..2].copy_from_slice(&(0x100 + id as u16).to_le_bytes());
             report(c, 0, &data).unwrap();
         }
-        let short = [255, 1, 1, 7];
-        report(c, 0, &short).unwrap();
+        let short = [255, 2, 1, 7];
+        let slot = report(c, 0, &short).unwrap();
         let used = c.state.used;
-        data[0] = 255;
-        assert!(report(c, 0, &data).is_none());
-        assert_eq!((c.state.used, c.state.missed), (used - 1, 1));
+        data[..2].copy_from_slice(&[255, 2]);
+        assert_eq!(report(c, 0, &data), Some(slot));
+        assert_eq!(&c.notify(slot).payload()[15..], data);
+        assert_eq!((c.state.used, c.state.missed), (used - 1, 0));
         assert!(c.state.reset_notice);
-        data[0] = 0;
-        let i = report(c, 0, &[0, 1, 0]).unwrap(); // shrink in place to zero bytes
-        assert_eq!(&c.notify(i).payload()[15..], &[0, 1, 0]);
-        data[0] = 255;
-        let j = report(c, 0, &data).unwrap();
-        assert_eq!(&c.notify(j).payload()[15..], data);
-        assert_eq!(c.state.used, used);
+        assert_eq!(report(c, 0, &[255, 2, 0]), Some(slot));
+        assert_eq!(&c.notify(slot).payload()[15..], &[255, 2, 0]);
+        assert_eq!(report(c, 0, &data), Some(slot));
+        assert_eq!(c.state.used, used - 1);
     });
 }

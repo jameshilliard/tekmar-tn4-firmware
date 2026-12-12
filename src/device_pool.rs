@@ -1,30 +1,70 @@
-//! One allocation for block payloads (ascending) and physical route
-//! counters (descending). Neither kind of insertion moves the other.
+//! One statically reserved arena, owned by the foreground task. From low to high:
+//! blocks | free | status | physical route counters | inventory.
+//! Each region is dense. References never survive a resize: block offsets count
+//! from the low end; the other indexes count back from their own region's end.
+use crate::inventory::{Device, NODES, SLOTS};
 use crate::tn4::PORT_COUNT;
 
-// The four-port build has less per-line storage and more room in main RAM.
-pub(crate) const BYTES: usize = if PORT_COUNT == 4 { 13_824 } else { 11_008 };
+pub(crate) const BYTES: usize = if PORT_COUNT == 4 { 20_732 } else { 19_428 };
 pub(crate) const ROW: usize = 4 + 4 * size_of::<u32>();
 pub(crate) const ROUTES: usize = BYTES / ROW;
-const _: () = assert!(BYTES < u16::MAX as usize);
+const DEVICE: usize = size_of::<Device>();
+const _: () = assert!(
+    BYTES < u16::MAX as usize
+        && BYTES.is_multiple_of(align_of::<Device>())
+        && align_of::<Device>() <= 4
+        && SLOTS < u8::MAX as usize
+);
 
+// Keep the arena first and aligned for checked, padding-free Device views.
+#[repr(C, align(4))]
 pub(crate) struct DevicePool {
     bytes: [u8; BYTES],
+    pub(crate) generation: u32,
     pub(crate) used: u16,
     routes: u16,
-    pub(crate) generation: u32,
+    status: u16,
+    devices: u8,
+    index: [u8; SLOTS], // one-based inventory row, zero if absent
+}
+
+// copy_within can panic. Validate both ranges before any overlapping move.
+pub(super) fn slide(bytes: &mut [u8], from: usize, to: usize, count: usize) -> Option<()> {
+    bytes.get(from..)?.get(..count)?;
+    bytes.get(to..)?.get(..count)?;
+    if from != to && count != 0 {
+        let base = bytes.as_mut_ptr();
+        // SAFETY: both ranges are inside this allocation; copy allows overlap.
+        unsafe { core::ptr::copy(base.add(from), base.add(to), count) };
+    }
+    Some(())
 }
 
 impl DevicePool {
     pub(crate) const EMPTY: Self = Self {
         bytes: [0; BYTES],
+        generation: 0,
         used: 0,
         routes: 0,
-        generation: 0,
+        status: 0,
+        devices: 0,
+        index: [0; SLOTS],
     };
 
+    fn routes_end(&self) -> usize {
+        BYTES - usize::from(self.devices) * DEVICE
+    }
+
+    fn status_end(&self) -> usize {
+        self.routes_end() - self.len() * ROW
+    }
+
     pub(crate) fn capacity(&self) -> usize {
-        BYTES - self.len() * ROW
+        self.status_end() - usize::from(self.status)
+    }
+
+    pub(crate) fn free(&self) -> usize {
+        self.capacity() - usize::from(self.used)
     }
 
     pub(crate) fn len(&self) -> usize {
@@ -40,23 +80,95 @@ impl DevicePool {
         self.bytes.get_mut(..end).unwrap_or_default()
     }
 
+    pub(crate) fn status_used(&self) -> u16 {
+        self.status
+    }
+
+    pub(crate) fn status(&self, offset: u16) -> Option<&[u8]> {
+        let end = self.status_end();
+        let start = end.checked_sub(usize::from(offset))?;
+        (offset <= self.status).then_some(())?;
+        self.bytes.get(start..end)
+    }
+
+    pub(crate) fn status_mut(&mut self, offset: u16) -> Option<&mut [u8]> {
+        let end = self.status_end();
+        let start = end.checked_sub(usize::from(offset))?;
+        (offset <= self.status).then_some(())?;
+        self.bytes.get_mut(start..end)
+    }
+
+    pub(crate) fn add_status(
+        &mut self,
+        size: usize,
+        write: impl FnOnce(&mut [u8]) -> Option<()>,
+    ) -> Option<u16> {
+        if size > self.free() {
+            return None;
+        }
+        let end = self.capacity();
+        write(self.bytes.get_mut(end - size..end)?)?;
+        self.status += size as u16;
+        Some(self.status)
+    }
+
+    pub(crate) fn remove_status(&mut self, offset: u16, size: usize) -> Option<()> {
+        if size > usize::from(offset) {
+            return None;
+        }
+        let start = self.capacity();
+        let prefix = usize::from(self.status.checked_sub(offset)?);
+        slide(&mut self.bytes, start, start + size, prefix)?;
+        self.status -= size as u16;
+        Some(())
+    }
+
+    pub(crate) fn clear_status(&mut self) {
+        self.status = 0;
+    }
+
+    // Move the entire lower region as a unit. No status or route index changes.
+    fn open(&mut self, end: usize, size: usize) -> Option<()> {
+        if size > self.free() {
+            return None;
+        }
+        let start = self.capacity();
+        slide(&mut self.bytes, start, start - size, end - start)
+    }
+
+    fn close(&mut self, end: usize, size: usize) -> Option<()> {
+        let start = self.capacity();
+        slide(&mut self.bytes, start, start + size, end - start)
+    }
+
     pub(crate) fn rows(&self) -> impl DoubleEndedIterator<Item = &[u8]> + ExactSizeIterator {
-        self.bytes.rchunks_exact(ROW).take(self.len())
+        self.bytes
+            .get(..self.routes_end())
+            .unwrap_or_default()
+            .rchunks_exact(ROW)
+            .take(self.len())
     }
 
     pub(crate) fn row_mut(&mut self, i: usize) -> Option<&mut [u8]> {
         let n = self.len();
-        self.bytes.rchunks_exact_mut(ROW).take(n).nth(i)
+        let end = self.routes_end();
+        self.bytes
+            .get_mut(..end)?
+            .rchunks_exact_mut(ROW)
+            .take(n)
+            .nth(i)
     }
 
     pub(crate) fn push(&mut self, path: [u8; 3]) -> Option<usize> {
         let i = self.len();
-        if i == ROUTES || self.capacity() < usize::from(self.used) + ROW {
-            return None;
-        }
-        let row = self.bytes.rchunks_exact_mut(ROW).nth(i)?;
+        let end = self.status_end();
+        self.open(end, ROW)?;
+        let row = self
+            .bytes
+            .get_mut(end - ROW..end)?
+            .first_chunk_mut::<ROW>()?;
         row.fill(0);
-        row.get_mut(..3)?.copy_from_slice(&path);
+        row[..3].copy_from_slice(&path);
         self.routes += 1;
         self.generation = self.generation.wrapping_add(1);
         Some(i)
@@ -67,17 +179,96 @@ impl DevicePool {
             return;
         }
         let Some(last) = self
-            .rows()
-            .next_back()
+            .bytes
+            .get(self.status_end()..)
             .and_then(|r| r.first_chunk::<ROW>())
             .copied()
         else {
             return;
         };
-        if let Some(row) = self.row_mut(i) {
+        if let Some(row) = self.row_mut(i).and_then(|r| r.first_chunk_mut::<ROW>()) {
             row.copy_from_slice(&last);
-            self.routes -= 1;
-            self.generation = self.generation.wrapping_add(1);
+            if self.close(self.status_end(), ROW).is_some() {
+                self.routes -= 1;
+                self.generation = self.generation.wrapping_add(1);
+            }
+        }
+    }
+
+    fn slot(port: usize, node: usize) -> Option<usize> {
+        (port < PORT_COUNT && node < NODES).then(|| port * NODES + node)
+    }
+
+    fn row(&self, port: usize, node: usize) -> Option<usize> {
+        let index = *self.index.get(Self::slot(port, node)?)?;
+        (index != 0).then(|| BYTES - usize::from(index) * DEVICE)
+    }
+
+    pub(crate) fn device(&self, port: usize, node: usize) -> Option<&Device> {
+        let start = self.row(port, node)?;
+        bytemuck::try_from_bytes(self.bytes.get(start..start + DEVICE)?).ok()
+    }
+
+    pub(crate) fn device_mut(&mut self, port: usize, node: usize) -> Option<&mut Device> {
+        let start = self.row(port, node)?;
+        bytemuck::try_from_bytes_mut(self.bytes.get_mut(start..start + DEVICE)?).ok()
+    }
+
+    pub(crate) fn admit(&mut self, port: usize, node: usize) -> Option<&mut Device> {
+        let slot = Self::slot(port, node)?;
+        if self.index.get(slot) == Some(&0) {
+            let end = self.routes_end();
+            self.open(end, DEVICE)?;
+            self.bytes.get_mut(end - DEVICE..end)?.fill(0);
+            self.devices += 1;
+            *self.index.get_mut(slot)? = self.devices;
+        }
+        self.device_mut(port, node)
+    }
+
+    pub(crate) fn remove_device(&mut self, port: usize, node: usize) {
+        let Some(slot) = Self::slot(port, node) else {
+            return;
+        };
+        let Some(start) = self.row(port, node) else {
+            return;
+        };
+        let Some(last) = self.index.iter().position(|&i| i == self.devices) else {
+            return;
+        };
+        let from = self.routes_end();
+        if slot < SLOTS
+            && last < SLOTS
+            && slide(&mut self.bytes, from, start, DEVICE).is_some()
+            && self.close(from, DEVICE).is_some()
+        {
+            self.index[last] = self.index[slot];
+            self.index[slot] = 0;
+            self.devices -= 1;
+        }
+    }
+
+    pub(crate) fn move_device(&mut self, port: usize, old: usize, new: usize) -> Option<()> {
+        let from = Self::slot(port, old)?;
+        let to = Self::slot(port, new)?;
+        if old != new && self.row(port, old).is_some() {
+            self.remove_device(port, new);
+            let row = core::mem::take(self.index.get_mut(from)?);
+            *self.index.get_mut(to)? = row;
+        }
+        Some(())
+    }
+
+    pub(crate) fn clear_devices(&mut self) {
+        if self
+            .close(self.routes_end(), usize::from(self.devices) * DEVICE)
+            .is_some()
+        {
+            self.devices = 0;
+            self.index.fill(0);
         }
     }
 }
+
+#[cfg(test)]
+mod tests;

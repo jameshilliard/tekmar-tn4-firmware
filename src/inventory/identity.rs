@@ -8,7 +8,8 @@ const VERSION_FIELDS: u8 = HAS_J | HAS_Z;
 const ALL: u8 = HAS_PRODUCT | VERSION_FIELDS;
 const Z_RADIX: u32 = 100;
 
-#[derive(Clone, Copy, Default)]
+#[derive(Clone, Copy, Default, bytemuck::Pod, bytemuck::Zeroable)]
+#[repr(C)]
 pub(super) struct Identity {
     product: [u8; 3],
     j: [u8; 2],

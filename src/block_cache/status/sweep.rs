@@ -229,11 +229,11 @@ impl Cache<'_> {
             .map_or(&[][..], |p| p.1);
         let mut ordinal = 0;
         let mut keys = heapless::Vec::<u8, SNOW_BATCH>::new();
-        for (j, s) in self.status.slots.iter().enumerate() {
-            if s.id() != snowmelt::REPORT || self.status.path(*s) != path {
+        for (j, s) in self.samples() {
+            if s.id() != snowmelt::REPORT || self.path(s) != path {
                 continue;
             }
-            let Some([a, 1, k, _, _]) = self.status.snow(*s) else {
+            let Some([a, 1, k, _, _]) = self.snow(s) else {
                 continue;
             };
             if a != address || !super::measured_key(k) || profile.contains(&k) {
@@ -305,12 +305,12 @@ impl Cache<'_> {
             return None;
         }
         let i = i - OBSERVED_START;
-        let s = *self.status.slots.get(i)?;
-        let p = self.status.path(s);
+        let s = self.sample(i)?;
+        let p = self.path(s);
         if p == VACANT || usize::from(p.port()) != port || !self.state.presence.recently_heard(p) {
             return None;
         }
-        if let Some([address, _, key, ..]) = self.status.snow(s) {
+        if let Some([address, _, key, ..]) = self.snow(s) {
             if !super::measured_key(key) || !self.snow_ready(p, i + OBSERVED_START, ms) {
                 return None;
             }
@@ -319,7 +319,7 @@ impl Cache<'_> {
         if snow_only {
             return None;
         }
-        let data = self.status.payload(s)?;
+        let data = self.payload(s)?;
         match s.id() {
             IO_REPLY | IO_CHANGE | IO_DISCOVERY if super::active_channel(s.id(), data) => {
                 let channel = data.get(..3)?;

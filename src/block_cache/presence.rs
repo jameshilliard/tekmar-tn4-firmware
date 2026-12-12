@@ -3,7 +3,7 @@ use super::{Cache, Endpoint, Routes, SLOTS};
 use crate::tn4::{NODE_MASK, PORT_COUNT};
 use crate::trpc::{BridgeError, Call, Reply, method, service};
 
-const CAPACITY: usize = PORT_COUNT * NODE_MASK as usize;
+pub(super) const CAPACITY: usize = PORT_COUNT * NODE_MASK as usize;
 const _: () = assert!(CAPACITY < u8::MAX as usize);
 // A quiet interval is not a declaration that the device has left the network.
 const RETURN_SECONDS: u32 = crate::inventory::DEVICE_TTL_SECONDS;
@@ -167,6 +167,19 @@ impl Directory {
             *probe = Probe::Idle;
         }
     }
+    pub(super) fn reclaimed(&mut self, count: u16) {
+        self.evicted_rows = self.evicted_rows.saturating_add(u32::from(count));
+    }
+
+    fn oldest(&self) -> Option<Endpoint> {
+        self.paths
+            .iter()
+            .zip(&self.last)
+            .take(usize::from(self.used))
+            .max_by_key(|(_, last)| self.now.wrapping_sub(**last))
+            .map(|(&p, _)| p)
+    }
+
     pub(super) fn need_space(&mut self) {
         self.pressure = true;
     }
@@ -303,21 +316,22 @@ impl Cache<'_> {
             return true;
         }
         let ep = self.routes.resolve(path);
+        let index = self.state.presence.index(ep);
+        if index.is_none()
+            && usize::from(self.state.presence.used) == CAPACITY
+            && let Some(old) = self.state.presence.oldest()
+        {
+            self.evict_peer(old);
+        }
+        let route = [path.port(), path.subnet, path.node()];
+        if !self.store.inventory.traffic.claim(route)
+            && (self.make_room(crate::device_pool::ROW, None).is_none()
+                || !self.store.inventory.traffic.claim(route))
+        {
+            self.state.presence.untracked = self.state.presence.untracked.saturating_add(1);
+        }
         let p = &mut self.state.presence;
         p.cancel(ep);
-        let index = p.index(ep);
-        if index.is_none() && usize::from(p.used) == CAPACITY {
-            p.untracked = p.untracked.saturating_add(1);
-            p.need_space();
-            return false;
-        }
-        if !self
-            .store
-            .traffic
-            .claim([path.port(), path.subnet, path.node()])
-        {
-            p.need_space();
-        }
         let i = index.unwrap_or(usize::from(p.used));
         let Some(last) = p.last.get_mut(i) else {
             return false;
@@ -355,14 +369,19 @@ impl Cache<'_> {
     }
     pub(super) fn check_presence(&mut self, ms: u32) {
         if let Some(old) = self.state.presence.tick(ms) {
-            let before = self.state.used;
-            self.forget(old.port(), Some((old.subnet, old.node())));
-            let p = &mut self.state.presence;
-            p.evictions = p.evictions.saturating_add(1);
-            p.evicted_rows = p
-                .evicted_rows
-                .saturating_add(u32::from(before - self.state.used));
+            self.evict_peer(old);
         }
+    }
+
+    fn evict_peer(&mut self, old: Endpoint) {
+        let before = self.state.used;
+        self.store
+            .inventory
+            .retire(self.routes.ports(old), old.subnet, old.node());
+        self.forget(old.port(), Some((old.subnet, old.node())));
+        let p = &mut self.state.presence;
+        p.evictions = p.evictions.saturating_add(1);
+        p.reclaimed(before - self.state.used);
     }
 
     pub fn presence_report(&mut self) -> Option<Reply> {

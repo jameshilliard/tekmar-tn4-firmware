@@ -982,7 +982,7 @@ def run(path, ram, fast=False, *, board, normal_reads=False, client_script=None,
                 elif phase == "cache-stats":
                     tag, capacity, used, generation, _, finds, history, pool, size, groups, on = struct.unpack("<BHH3IBHHBB", body)
                     assert tag == 0 and 0 < used <= capacity == 512 and generation and history and on == 1 and not finds
-                    assert 0 < size <= pool <= 11008 and not groups
+                    assert 0 < size <= pool < 19428 and not groups
                     phase = "cache-unsubscribe"
                     extension(0x17, b"\0", True)
                 else:

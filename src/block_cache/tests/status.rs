@@ -3,7 +3,7 @@ use super::*;
 use crate::tn4::tx::{Mode, Request, Sender};
 
 fn request(c: &mut Cache, cursor: u8) -> Vec<u8, 96> {
-    let r = c.status.handle(
+    let r = c.status_handle(
         &Call {
             method: method::NORMAL_STATUS_CACHE,
             service: service::REQUEST,
@@ -13,7 +13,7 @@ fn request(c: &mut Cache, cursor: u8) -> Vec<u8, 96> {
     );
     Vec::from_slice(&r.payload()[5..]).unwrap()
 }
-fn rows(c: &mut Cache) -> std::vec::Vec<std::vec::Vec<u8>> {
+pub(super) fn rows(c: &mut Cache) -> std::vec::Vec<std::vec::Vec<u8>> {
     let mut cursor = 0;
     let mut out = std::vec::Vec::new();
     loop {
@@ -32,7 +32,7 @@ fn observe(c: &mut Cache, port: usize, id: u32, body: &[u8], t: u32) {
 }
 
 fn directory(c: &mut Cache) -> [u8; 35] {
-    let r = c.status.handle(
+    let r = c.status_handle(
         &Call {
             method: method::NORMAL_STATUS_CACHE,
             service: service::REQUEST,
@@ -46,14 +46,15 @@ fn directory(c: &mut Cache) -> [u8; 35] {
 #[test]
 fn optional_scan_keys_yield_to_operating_state_even_when_recently_seen() {
     check(|c| {
-        for i in 0..100 {
-            observe(c, 0, 0x17e, &[9 + 8 * (i / 20), 1, 1 + i % 20, i, 0xff], 1);
+        for i in 0..u8::MAX {
+            observe(c, 0, 0x17e, &[9 + 8 * (i / 22), 1, 1 + i % 22, i, 0xff], 1);
         }
         observe(c, 0, 0x17e, &[9, 1, 2, 1, 0xff], 10);
         let d = directory(c);
-        assert_eq!(&d[..3], &[0, 100, 100]);
-        assert_eq!(&d[20..24], &[0x6c, 2, 0, 0]);
-        c.status.handle(
+        assert_eq!(&d[..3], &[0, 255, 255]);
+        let initial_bytes = u16::from_le_bytes(d[22..24].try_into().unwrap());
+        assert_eq!(initial_bytes, 255 * 8 + 79 * 7);
+        c.status_handle(
             &Call {
                 method: method::NORMAL_STATUS_CACHE,
                 service: service::UPDATE,
@@ -62,17 +63,21 @@ fn optional_scan_keys_yield_to_operating_state_even_when_recently_seen() {
             0,
         );
         observe(c, 0, 0x367, &[1, 0, 0], 11);
-        assert_eq!(&c.status.report().unwrap().payload()[5..], &[3]);
-        observe(c, 0, 0x17e, &[9, 1, 2, 1, 0xff], 12);
+        assert_eq!(&c.status_report().unwrap().payload()[5..], &[3]);
         let d = directory(c);
-        assert_eq!(&d[11..15], &1u32.to_le_bytes());
-        assert_eq!(&d[22..24], &5u16.to_le_bytes());
+        assert_eq!(&d[11..15], &0u32.to_le_bytes());
+        assert_eq!(&d[22..24], &(initial_bytes + 5).to_le_bytes());
         assert_eq!(&d[24..28], &1u32.to_le_bytes());
-        assert_eq!(&d[28..], &[99, 0, 0, 1, 0, 0, 0]);
+        assert_eq!(&d[28..], &[254, 0, 0, 1, 0, 0, 0]);
         let all = rows(c);
+        assert_eq!(all.len(), 255);
         assert!(!all.iter().any(|r| r.ends_with(&[9, 1, 2, 1, 0xff])));
         assert!(all.iter().any(|r| r.ends_with(&[9, 1, 1, 0, 0xff])));
         assert!(all.iter().any(|r| r.ends_with(&[0x67, 3, 1, 0, 0])));
+        // A new lower-priority sample must also be admitted immediately.
+        observe(c, 0, 0x17e, &[9, 1, 2, 1, 0xff], 12);
+        assert!(rows(c).iter().any(|r| r.ends_with(&[9, 1, 2, 1, 0xff])));
+        assert_eq!(&directory(c)[24..28], &2u32.to_le_bytes());
     });
 }
 
@@ -82,39 +87,39 @@ fn additional_snow_groups_fall_back_to_the_pool_and_free_on_readdress() {
         for n in 1..=9 {
             observe(c, 0, 0x17e, &[8 * n + 1, 1, 0x22, n, 0x80], 1);
         }
-        assert_eq!(&directory(c)[22..24], &[7, 0]);
+        assert_eq!(&directory(c)[22..24], &[9 * 8 + 7, 0]);
         observe(c, 0, 0x17e, &[73, 1, 0x22, 9, 0xff], 2);
         assert_eq!(&rows(c)[8][14..], &[73, 1, 0x22, 9, 0xff]);
-        c.status.readdress_snowmelt(Endpoint::at(0, 1, 2));
+        c.readdress_snowmelt(Endpoint::at(0, 1, 2));
         observe(c, 0, 0x17e, &[73, 1, 0x22, 9, 0], 3);
         let d = directory(c);
         assert_eq!(d[2], 1);
-        assert_eq!(&d[22..24], &[0, 0]);
+        assert_eq!(&d[22..24], &[8, 0]);
     });
 }
 
 #[test]
-fn pool_pressure_does_not_evict_unrelated_rows_for_an_impossible_admission() {
+fn status_can_borrow_past_the_old_payload_limit_and_return_space_on_shrink() {
     check(|c| {
         let path = Endpoint::at(0, 1, 2);
         let mut report = [7; 63];
         for i in 0..9 {
             report[0] = i << 4;
-            c.status.observe(path, 0x24f, &report, 1);
+            c.observe_status(path, 0x24f, &report, 1);
         }
-        c.status.observe(path, 0x1f5, &[1; 13], 1);
+        c.observe_status(path, 0x1f5, &[1; 13], 1);
         report[0] = 0x90;
-        c.status.observe(path, 0x24f, &report, 2);
+        c.observe_status(path, 0x24f, &report, 2);
         let d = directory(c);
-        assert_eq!(d[2], 10);
-        assert_eq!(&d[11..15], &1u32.to_le_bytes());
-        assert_eq!(&d[22..24], &600u16.to_le_bytes());
+        assert_eq!(d[2], 11);
+        assert_eq!(&d[11..15], &0u32.to_le_bytes());
+        assert_eq!(&d[22..24], &753u16.to_le_bytes());
         assert_eq!(&d[24..28], &0u32.to_le_bytes());
-        c.status.observe(path, 0x24f, &report[..20], 3);
+        c.observe_status(path, 0x24f, &report[..20], 3);
         let d = directory(c);
-        assert_eq!(&d[22..24], &607u16.to_le_bytes());
-        assert_eq!(&d[24..28], &1u32.to_le_bytes());
-        assert_eq!(&d[28..], &[0, 0, 0, 0, 10, 0, 0]);
+        assert_eq!(&d[22..24], &710u16.to_le_bytes());
+        assert_eq!(&d[24..28], &0u32.to_le_bytes());
+        assert_eq!(&d[28..], &[0, 1, 0, 0, 10, 0, 0]);
     });
 }
 
@@ -222,21 +227,21 @@ fn shared_reporting_orders_multi_key_changes_and_resyncs_superseded_slots() {
             service: service::UPDATE,
             body: &[1],
         };
-        c.status.handle(&on, 0);
+        c.status_handle(&on, 0);
         observe(c, 0, 0x17e, &[9, 2, 0x19, 2, 0, 0x22, 4, 5], 1);
         for (seq, key) in [(1u32, 0x19), (2, 0x22)] {
-            let r = c.status.report().unwrap();
+            let r = c.status_report().unwrap();
             let data = &r.payload()[5..];
             assert_eq!(data[0], 1);
             assert_eq!(&data[2..6], &seq.to_le_bytes());
             assert_eq!(data[18], key);
         }
         observe(c, 0, 0x17e, &[9, 1, 0x22, 4, 5], 2);
-        assert!(c.status.report().is_none());
+        assert!(c.status_report().is_none());
         observe(c, 0, 0x17e, &[9, 1, 0x22, 5, 5], 3);
         observe(c, 0, 0x17e, &[9, 1, 0x22, 6, 5], 4);
-        assert_eq!(&c.status.report().unwrap().payload()[5..], &[3]);
-        assert!(c.status.report().is_none());
+        assert_eq!(&c.status_report().unwrap().payload()[5..], &[3]);
+        assert!(c.status_report().is_none());
         assert!(rows(c).iter().any(|r| r.ends_with(&[0x22, 6, 5])));
     });
 }
@@ -541,7 +546,7 @@ fn master_presence_maps_and_empty_heartbeats_survive_pool_compaction() {
             (0x3ff, &[]),
             (0x32f, &[1, 0, 0]),
         ] {
-            c.status.observe(Endpoint::at(0, 1, 2), id, body, 3);
+            c.observe_status(Endpoint::at(0, 1, 2), id, body, 3);
         }
         let values = rows(c);
         assert_eq!(values.len(), 3);

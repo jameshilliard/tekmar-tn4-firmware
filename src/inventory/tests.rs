@@ -32,7 +32,15 @@ fn short_setpoint_status_does_not_panic_or_classify_a_device() {
     let mut inv = Inventory::new();
     for body in [&[][..], &[0][..]] {
         observe(&mut inv, 0, 1, 1, message::SETPOINT_STATUS, body, 0);
-        assert!(!inv.ports[0].devices[0].live.is_setpoint_device());
+        assert!(
+            !inv.traffic
+                .pool
+                .device(0, 0)
+                .copied()
+                .unwrap_or_default()
+                .live
+                .is_setpoint_device()
+        );
     }
 }
 
@@ -585,6 +593,10 @@ fn taking_address_is_report_only_and_follows_the_known_device() {
         let header = 0x3e7_00000 | u32::from(subnet) << 12 | 23 << 6 | 2;
         let [a, b, c, d] = header.to_be_bytes();
         inv.observe(0, &[a, b, c, d, old[0], old[1]], now)
+            .map(|event| match event {
+                Observation::Moved(moved) => moved,
+                Observation::NeedSpace => panic!("unexpected pressure"),
+            })
             .map(AddressMove::report)
     };
     observe(&mut inv, 0, 0, 24, 0x2e7, &[0, 0, 7, 7, 8, 9], 0);
@@ -1142,7 +1154,15 @@ fn setpoint_blocks_need_supported_application_or_a_complete_target_word() {
         &[0x2c, 0, 0, 0x34, 0x12],
     ] {
         observe(&mut inv, 0, 0, 1, 0x2e7, data, 1);
-        assert!(!inv.ports[0].devices[0].live.is_setpoint_device());
+        assert!(
+            !inv.traffic
+                .pool
+                .device(0, 0)
+                .copied()
+                .unwrap_or_default()
+                .live
+                .is_setpoint_device()
+        );
         assert_eq!(
             call(&mut inv, 0x127, 1, &[24, 0], 1).unwrap().payload()[7],
             1
@@ -1150,7 +1170,15 @@ fn setpoint_blocks_need_supported_application_or_a_complete_target_word() {
     }
     // A full compact target at offsets two and three establishes capability.
     observe(&mut inv, 0, 0, 1, 0x2e7, &[0x2c, 0, 0x0c, 0x34, 0x12], 1);
-    assert!(inv.ports[0].devices[0].live.is_setpoint_device());
+    assert!(
+        inv.traffic
+            .pool
+            .device(0, 0)
+            .copied()
+            .unwrap_or_default()
+            .live
+            .is_setpoint_device()
+    );
     assert_eq!(
         call(&mut inv, 0x127, 1, &[24, 0], 1).unwrap().payload()[7],
         255
@@ -1801,9 +1829,10 @@ fn sparse_reports_rotate_across_ports_and_clear_expired_slots() {
         [(0, 23u16, 22, 1), (2, 2011, 10, 160), (3, 3002, 1, 160)]
     {
         let p = &mut inv.ports[port];
-        p.devices[node].address = address;
-        p.devices[node].last_seen = last_seen;
-        p.devices[node].live.dirty = Field::Attributes.mask() | Field::Temperature.mask();
+        let row = inv.traffic.pool.admit(port, node).unwrap();
+        row.address = address;
+        row.last_seen = last_seen;
+        row.live.dirty = Field::Attributes.mask() | Field::Temperature.mask();
         p.pending |= 1 << node;
     }
     for (method, address) in [(0x1f, 2011u16), (0x1f, 3002), (0x37, 2011), (0x37, 3002)] {

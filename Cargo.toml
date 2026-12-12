@@ -12,6 +12,7 @@ default = ["482-late"]
 ram-trial = []
 
 [dependencies]
+bytemuck = { version = "1", features = ["derive"] }
 heapless = { version = "0.9", features = ["portable-atomic-critical-section"] }
 
 [target.'cfg(target_os = "none")'.dependencies]

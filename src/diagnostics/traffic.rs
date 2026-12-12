@@ -70,7 +70,7 @@ impl Traffic {
         pool: DevicePool::EMPTY,
     };
 
-    fn index(&self, path: Path) -> Option<usize> {
+    pub(crate) fn index(&self, path: Path) -> Option<usize> {
         self.pool.rows().position(|r| r.starts_with(&path))
     }
 
@@ -111,6 +111,14 @@ impl Traffic {
         false
     }
 
+    pub(crate) fn reclaim_route(&mut self) -> bool {
+        let Some(last) = self.pool.len().checked_sub(1) else {
+            return false;
+        };
+        self.pool.remove(last);
+        true
+    }
+
     pub(crate) fn claim(&mut self, path: Path) -> bool {
         let index = self
             .index(path)
@@ -146,18 +154,26 @@ impl Traffic {
         true
     }
 
-    pub fn received(&mut self, port: usize, body: &[u8]) {
+    pub(crate) fn source(port: usize, body: &[u8]) -> Option<Path> {
+        let h = header(body)?;
+        Some([
+            port as u8,
+            (h >> tn4::SUBNET_SHIFT) as u8,
+            (h >> tn4::NODE_SHIFT) as u8 & NODE_MASK,
+        ])
+    }
+
+    pub(crate) fn target(port: usize, body: &[u8]) -> Option<Path> {
+        let [s, n] = destination(body)?;
+        Some([port as u8, s, n])
+    }
+
+    pub(crate) fn received(&mut self, port: usize, body: &[u8]) {
         let Some(slot) = self.ports.get_mut(port) else {
             return;
         };
         slot.counts.rx = slot.counts.rx.saturating_add(1);
-        let path = header(body).map(|h| {
-            [
-                port as u8,
-                (h >> tn4::SUBNET_SHIFT) as u8,
-                (h >> tn4::NODE_SHIFT) as u8 & NODE_MASK,
-            ]
-        });
+        let path = Self::source(port, body);
         if !path.is_some_and(|p| self.increment(p, Field::Rx))
             && let Some(slot) = self.ports.get_mut(port)
         {
@@ -169,12 +185,12 @@ impl Traffic {
             slot.invalid = slot.invalid.saturating_add(1);
         }
     }
-    pub fn transmitted(&mut self, port: usize, body: &[u8], outcome: Outcome) {
+    pub(crate) fn transmitted(&mut self, port: usize, body: &[u8], outcome: Outcome) {
         let Some(slot) = self.ports.get_mut(port) else {
             return;
         };
         let field = slot.counts.tx(outcome);
-        if !destination(body).is_some_and(|[s, n]| self.increment([port as u8, s, n], field))
+        if !Self::target(port, body).is_some_and(|path| self.increment(path, field))
             && let Some(slot) = self.ports.get_mut(port)
         {
             slot.tx_unattributed = slot.tx_unattributed.saturating_add(1);
@@ -364,7 +380,7 @@ mod tests {
         let update = [0x6d, 0xf0, 0, 4, 0, 1, 5, 0]; // single target: 0:1
         for _ in 0..2 {
             t.received(0, &[0, 0, 0, 64]); // registered
-            t.received(0, &[0, 0, 1, 0]); // no free directory slot
+            t.received(0, &[0, 0, 7, 192]); // node 31 is not in the registry
             t.invalid(0);
             for outcome in [Outcome::Ack, Outcome::NoAck, Outcome::ArbitrationLost] {
                 t.transmitted(0, &update, outcome);

@@ -100,7 +100,8 @@ impl Field {
     }
 }
 
-#[derive(Clone, Copy, Default)]
+#[derive(Clone, Copy, Default, bytemuck::Pod, bytemuck::Zeroable)]
+#[repr(C)]
 pub(super) struct Telemetry {
     air: u16,
     slab: u16,

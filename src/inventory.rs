@@ -1,4 +1,6 @@
 //! Normal-mode inventory. Bus addresses, not product numbers, identify entries.
+use crate::device_pool::DevicePool;
+use crate::diagnostics::traffic::Traffic;
 use crate::report_cursor::ReportCursor;
 use crate::tn4::{self, block, message, snowmelt};
 use crate::trpc::{BridgeError, Call, GatewayVersion, Reply, method, service};
@@ -21,9 +23,9 @@ use identity::Identity;
 use settings::{Operation, Setting};
 use telemetry::{Field, Telemetry};
 
-const NODES: usize = 24;
+pub(crate) const NODES: usize = 24;
 const PORTS: usize = tn4::PORT_COUNT;
-const SLOTS: usize = PORTS * NODES;
+pub(crate) const SLOTS: usize = PORTS * NODES;
 const NETWORK_ERROR_REPORT_CAPACITY: usize = 128;
 use method::{
     DEVICE_INVENTORY as INVENTORY, DEVICE_TYPE as PRODUCT, DEVICE_VERSION as VERSION,
@@ -44,26 +46,29 @@ const BLOCK_REQUEST_FRAME_BYTES: usize = tn4::HEADER_BYTES + BLOCK_REQUEST_PAYLO
 const UNKNOWN: u32 = u32::MAX;
 const TARGET_WORD_STARTS: u8 = 0b0101_0101; // First byte of each little-endian target word.
 
-#[derive(Clone, Copy, Default)]
-struct Device {
-    address: u16,
-    subnet: u8,
+#[repr(C)]
+#[derive(Clone, Copy, Default, bytemuck::Pod, bytemuck::Zeroable)]
+pub(crate) struct Device {
     last_seen: u32,
-    identity: Identity,
+    address: u16,
     incarnation: u16,
-    identity_delay: u8,
     // A thermostat rechecks heating mode; a setpoint controller rechecks its
     // application. The latter never exposes a thermostat mode.
     profile_delay: u16,
-    mode_evidence: air::ModeEvidence,
     sensor_delay: u16,
+    live: Telemetry,
+    identity: Identity,
+    subnet: u8,
+    identity_delay: u8,
+    mode_evidence: air::ModeEvidence,
     fan_delay: u8,
     rh_delay: u8,
-    live: Telemetry,
 }
 
+const _: () = assert!(size_of::<Device>() == 64);
+
 impl Device {
-    const EMPTY: Self = Self {
+    pub(crate) const EMPTY: Self = Self {
         address: 0,
         subnet: 0,
         last_seen: 0,
@@ -100,22 +105,22 @@ struct Port {
     link: NormalLine,
     reads: reads::Reads,
     subnet: Option<u8>,
-    devices: [Device; NODES],
     pending: u32,
     job: Operation,
     native_mode_edit: Option<(u8, u8)>,
 }
 
-impl Port {
-    fn mode_target(&self, subnet: u8, node: u8, now: u32) -> Option<usize> {
+impl DevicePool {
+    fn mode_target(&self, port: usize, subnet: u8, node: u8, now: u32) -> Option<usize> {
         let index = usize::from(node.checked_sub(1)?);
-        let row = self.devices.get(index)?;
+        let row = self.device(port, index)?;
         (row.present(now) && row.subnet == subnet && row.live.configured(Setting::Mode))
             .then_some(index)
     }
 }
 
 pub struct Inventory {
+    pub traffic: Traffic,
     air_groups: air::AirGroups,
     groups: groups::Groups,
     broadcasts: broadcast::Broadcasts,
@@ -142,6 +147,7 @@ impl Default for Inventory {
 impl Inventory {
     pub const fn new() -> Self {
         Self {
+            traffic: Traffic::EMPTY,
             air_groups: air::AirGroups::EMPTY,
             groups: groups::Groups::EMPTY,
             broadcasts: broadcast::Broadcasts::EMPTY,
@@ -152,7 +158,6 @@ impl Inventory {
                     link: NormalLine::COLD,
                     reads: reads::Reads::EMPTY,
                     subnet: None,
-                    devices: [Device::EMPTY; NODES],
                     pending: 0,
                     job: Operation::IDLE,
                     native_mode_edit: None,
@@ -169,6 +174,12 @@ impl Inventory {
             report_cursor: ReportCursor::START,
         }
     }
+}
+
+fn location(address: u16) -> Option<(usize, usize)> {
+    let port = usize::from(address / ADDRESS_PORT_SCALE);
+    let node = NODES.checked_sub(usize::from(address % ADDRESS_BUS_SCALE))?;
+    (port < PORTS && node < NODES).then_some((port, node))
 }
 
 fn node_index(node: u8) -> Option<usize> {
@@ -226,6 +237,11 @@ pub enum Answer {
     Reply(Reply),
 }
 
+pub(crate) enum Observation {
+    Moved(AddressMove),
+    NeedSpace,
+}
+
 pub struct AddressMove {
     old: u16,
     new: u16,
@@ -241,7 +257,7 @@ impl AddressMove {
 
 impl Inventory {
     /// Consume a validated native frame. Never initiate an application write.
-    pub fn observe(&mut self, port: usize, frame: &[u8], now: u32) -> Option<AddressMove> {
+    pub(crate) fn observe(&mut self, port: usize, frame: &[u8], now: u32) -> Option<Observation> {
         let (&[a, b, c, d], data) = frame.split_first_chunk::<4>()?;
         let header = u32::from_be_bytes([a, b, c, d]);
         if data.len() != usize::from(d & tn4::PAYLOAD_MASK) {
@@ -250,13 +266,14 @@ impl Inventory {
         let message = (header >> tn4::MESSAGE_SHIFT) & tn4::MESSAGE_MASK;
         let subnet = (header >> tn4::SUBNET_SHIFT) as u8;
         let bus = self.ports.get_mut(port)?;
+        let pool = &mut self.traffic.pool;
         bus.link.peer(message);
         if message == message::BLOCK_UPDATE {
             let update = block::Update::parse(data)?;
             bus.job.competing_update(&update);
             if update.block == [block::HEATING_SETUP, 0]
-                && let Some(i) = bus.mode_target(update.subnet, update.node, now)
-                && let Some(row) = bus.devices.get_mut(i)
+                && let Some(i) = pool.mode_target(port, update.subnet, update.node, now)
+                && let Some(row) = pool.device_mut(port, i)
             {
                 row.invalidate_mode();
                 bus.reads.mode_changed(i);
@@ -305,7 +322,9 @@ impl Inventory {
                 if bus.job.active() {
                     bus.job.fail();
                 }
-                bus.devices.fill(Device::default());
+                for i in 0..NODES {
+                    pool.remove_device(port, i);
+                }
                 bus.pending = 0;
                 bus.reads = reads::Reads::EMPTY;
             }
@@ -317,7 +336,7 @@ impl Inventory {
             node: node as u8,
         };
         if message == message::AIR_GROUP_CONFIG {
-            let row = &mut bus.devices[node];
+            let row = pool.device_mut(port, node)?;
             if row.present(now) && row.subnet == subnet {
                 self.air_groups.configuration(source, data);
                 if row.live.configured(Setting::Mode) && row.mode_evidence.role_changed(data) {
@@ -337,7 +356,7 @@ impl Inventory {
                 return None;
             };
             let old = node_index(*old_node)?;
-            let previous = &bus.devices[old];
+            let previous = pool.device(port, old)?;
             if !previous.present(now) || previous.subnet != *old_subnet {
                 return None;
             }
@@ -346,7 +365,7 @@ impl Inventory {
                 new: address,
             };
             self.mode_reads.forget(moved.old);
-            let replaced_address = bus.devices.get(node)?.address;
+            let replaced_address = pool.device(port, node).map_or(0, |d| d.address);
             self.mode_reads.forget(replaced_address);
             let previous_source = air::Source {
                 node: old as u8,
@@ -357,15 +376,12 @@ impl Inventory {
             if bus.job.active() && [moved.old, replaced_address].contains(&bus.job.address) {
                 bus.job.fail();
             }
-            if old != node {
-                let previous = core::mem::take(bus.devices.get_mut(old)?);
-                *bus.devices.get_mut(node)? = previous;
-            }
+            pool.move_device(port, old, node)?;
             bus.reads.forget(old);
             bus.reads.forget(node);
             self.incarnation = self.incarnation.wrapping_add(1);
             bus.pending &= !(1 << old | 1 << node);
-            let row = &mut bus.devices[node];
+            let row = pool.device_mut(port, node)?;
             row.incarnation = self.incarnation;
             row.invalidate_mode();
             row.live.forget_air_mode_hint();
@@ -377,7 +393,7 @@ impl Inventory {
             row.address = address;
             row.subnet = subnet;
             row.last_seen = now;
-            return Some(moved);
+            return Some(Observation::Moved(moved));
         }
         let required = match message {
             snowmelt::REPORT
@@ -396,13 +412,14 @@ impl Inventory {
                 if block::report_layout(*support, fields.len()).is_none() {
                     // A malformed matching setting reply can fail the operation,
                     // but it is not evidence for the device cache or background reads.
-                    bus.job
-                        .sample(address, subnet, data, &bus.devices[node].live);
+                    if let Some(row) = pool.device(port, node) {
+                        bus.job.sample(address, subnet, data, &row.live);
+                    }
                     return None;
                 }
                 message::payload_bytes::BLOCK_REPORT_PREFIX
             }
-            message::SCHEDULE_STATUS if bus.devices[node].present(now) => {
+            message::SCHEDULE_STATUS if pool.device(port, node)?.present(now) => {
                 message::payload_bytes::SCHEDULE_STATUS
             }
             message::RH_REPORT => {
@@ -415,16 +432,16 @@ impl Inventory {
         if data.len() < required {
             return None;
         }
-        let row = &mut bus.devices[node];
-        let present = row.present(now);
-        let expected_subnet = if present {
-            row.subnet
-        } else {
-            *bus.subnet.get_or_insert(subnet)
-        };
+        let existing = pool.device(port, node).filter(|row| row.present(now));
+        let present = existing.is_some();
+        let expected_subnet =
+            existing.map_or_else(|| *bus.subnet.get_or_insert(subnet), |row| row.subnet);
         if expected_subnet != subnet {
             return None;
         }
+        let Some(row) = pool.admit(port, node) else {
+            return Some(Observation::NeedSpace);
+        };
         let identity = match (message, data) {
             (message::BLOCK_REPORT, [block::DEVICE_INFO, 0, mask, values @ ..]) => {
                 Identity::read(*mask, values)
@@ -614,7 +631,34 @@ impl Inventory {
         None
     }
 
+    pub(crate) fn retire(&mut self, ports: u8, subnet: u8, node: u8) {
+        let Some(i) = node_index(node) else { return };
+        for (p, bus) in self.ports.iter_mut().enumerate() {
+            if ports & (1 << p) == 0 {
+                continue;
+            }
+            let Some(row) = self
+                .traffic
+                .pool
+                .device(p, i)
+                .filter(|d| d.subnet == subnet)
+            else {
+                continue;
+            };
+            if bus.job.active() && bus.job.address == row.address {
+                bus.job.fail();
+            }
+            self.mode_reads.forget(row.address);
+            self.air_groups
+                .retain(|s| usize::from(s.port) != p || usize::from(s.node) != i);
+            bus.reads.forget(i);
+            bus.pending &= !(1 << i);
+            self.traffic.pool.remove_device(p, i);
+        }
+    }
+
     pub fn reset(&mut self) {
+        self.traffic.pool.clear_devices();
         self.mode_reads = mode_reads::ModeReads::EMPTY;
         self.air_groups = air::AirGroups::EMPTY;
         self.groups = groups::Groups::EMPTY;
@@ -624,7 +668,6 @@ impl Inventory {
             port.reads = reads::Reads::EMPTY;
             port.link = NormalLine::COLD;
             port.subnet = None;
-            port.devices.fill(Device::default());
             port.pending = 0;
             port.job = Operation::IDLE;
             port.native_mode_edit = None;
@@ -647,8 +690,8 @@ impl Inventory {
         let Some(bus) = self.ports.get_mut(p) else {
             return false;
         };
-        if let Some(i) = bus.mode_target(subnet, node, now) {
-            let Some(row) = bus.devices.get_mut(i) else {
+        if let Some(i) = self.traffic.pool.mode_target(p, subnet, node, now) {
+            let Some(row) = self.traffic.pool.device_mut(p, i) else {
                 return false;
             };
             if bus.job.changing_mode(row.address) {
@@ -664,7 +707,7 @@ impl Inventory {
             return;
         };
         if let Some((subnet, node)) = bus.native_mode_edit.take()
-            && let Some(i) = bus.mode_target(subnet, node, now)
+            && let Some(i) = self.traffic.pool.mode_target(p, subnet, node, now)
         {
             bus.reads.mode_changed(i);
         }
@@ -672,30 +715,38 @@ impl Inventory {
     pub fn tick(&mut self, now: u32) {
         self.broadcasts.retry_unclaimed();
         self.air_groups.retain(|s| {
-            self.ports
-                .get(usize::from(s.port))
-                .and_then(|port| port.devices.get(usize::from(s.node)))
+            self.traffic
+                .pool
+                .device(usize::from(s.port), usize::from(s.node))
                 .is_some_and(|row| row.present(now))
         });
         self.mode_reads.expire(now, |address, incarnation| {
-            let Some(bus) = self
-                .ports
-                .get_mut(usize::from(address / ADDRESS_PORT_SCALE))
-            else {
-                return;
-            };
-            if let Some((i, row)) = bus.devices.iter_mut().enumerate().find(|(_, row)| {
-                row.address == address
-                    && row.incarnation == incarnation
-                    && row.present(now)
-                    && row.live.configured(Setting::Mode)
-            }) {
+            if let Some((p, i)) = location(address)
+                && let Some(bus) = self.ports.get_mut(p)
+                && let Some(row) = self.traffic.pool.device_mut(p, i)
+                && row.address == address
+                && row.incarnation == incarnation
+                && row.present(now)
+                && row.live.configured(Setting::Mode)
+            {
                 // The unavailable reply is final. Only peer evidence can restore a subscriber.
                 row.live.forget_mode_report();
                 bus.reads.mode_changed(i);
             }
         });
-        for port in &mut self.ports {
+        for (p, port) in self.ports.iter_mut().enumerate() {
+            for i in 0..NODES {
+                if self
+                    .traffic
+                    .pool
+                    .device(p, i)
+                    .is_some_and(|d| !d.present(now))
+                {
+                    self.traffic.pool.remove_device(p, i);
+                    port.reads.forget(i);
+                    port.pending &= !(1 << i);
+                }
+            }
             port.link.tick(now);
         }
         self.outdoor.tick(now, self.reporting, &mut self.broadcasts);
@@ -744,8 +795,11 @@ impl Inventory {
 
     pub fn set_reporting(&mut self, on: bool, now: u32) {
         if on && !self.reporting {
-            for port in &mut self.ports {
-                for (i, row) in port.devices.iter_mut().enumerate() {
+            for (p, port) in self.ports.iter_mut().enumerate() {
+                for i in 0..NODES {
+                    let Some(row) = self.traffic.pool.device_mut(p, i) else {
+                        continue;
+                    };
                     row.live.forget_mode_report();
                     if row.present(now) && row.cached_mode(now).is_some() {
                         row.live.dirty |= Field::Mode.mask();
@@ -764,12 +818,12 @@ impl Inventory {
     }
 
     fn discard_fields(&mut self, mask: u16) {
-        for port in &mut self.ports {
+        for (p, port) in self.ports.iter_mut().enumerate() {
             let mut pending = port.pending;
             while pending != 0 {
                 let i = pending.trailing_zeros() as usize;
                 pending &= pending - 1;
-                let Some(row) = port.devices.get_mut(i) else {
+                let Some(row) = self.traffic.pool.device_mut(p, i) else {
                     port.pending &= !(1 << i);
                     continue;
                 };
@@ -799,7 +853,7 @@ impl Inventory {
         let banks = self.ports.each_ref().map(|p| p.pending);
         self.report_cursor.select(&banks, |(port, node)| {
             let p = self.ports.get_mut(port)?;
-            let row = p.devices.get_mut(node)?;
+            let row = self.traffic.pool.device_mut(port, node)?;
             let r = if row.present(now) {
                 // Do not send a new mode Report ahead of an older explicit reply.
                 if row.live.dirty & Field::Mode.mask() != 0
@@ -883,17 +937,17 @@ impl Inventory {
                 return Answer::Silent;
             };
             let address = u16::from_le_bytes(a);
-            let Some(bus) = self
-                .ports
-                .get_mut(usize::from(address / ADDRESS_PORT_SCALE))
-            else {
+            let Some((p, i)) = location(address) else {
                 return Answer::Silent;
             };
-            let Some((i, row)) = bus
-                .devices
-                .iter_mut()
-                .enumerate()
-                .find(|(_, r)| r.address == address && r.present(now))
+            let Some(bus) = self.ports.get_mut(p) else {
+                return Answer::Silent;
+            };
+            let Some(row) = self
+                .traffic
+                .pool
+                .device_mut(p, i)
+                .filter(|r| r.address == address && r.present(now))
             else {
                 return Answer::Silent;
             };
@@ -1007,9 +1061,9 @@ impl Inventory {
             self.air_groups.retain(|s| {
                 address != 0
                     && self
-                        .ports
-                        .get(usize::from(s.port))
-                        .and_then(|p| p.devices.get(usize::from(s.node)))
+                        .traffic
+                        .pool
+                        .device(usize::from(s.port), usize::from(s.node))
                         .is_some_and(|row| row.address != address)
             });
             if address == 0 {
@@ -1023,17 +1077,22 @@ impl Inventory {
                 }
             }
         }
-        let rows = self.ports.iter_mut().flat_map(|p| &mut p.devices);
+        let pool = &mut self.traffic.pool;
         if call.method == INVENTORY && address == 0 {
             if call.service == service::UPDATE {
-                for row in rows {
-                    row.address = 0;
+                pool.clear_devices();
+                for p in &mut self.ports {
+                    p.pending = 0;
+                    p.reads = reads::Reads::EMPTY;
                 }
                 return Answer::Reply(call.ok(&[0, 0]));
             }
             self.cursor = 0;
             self.remaining = 1; // terminator, including for an empty inventory
-            for row in rows.filter(|r| r.present(now)) {
+            for row in (0..SLOTS)
+                .filter_map(|i| pool.device(i / NODES, i % NODES))
+                .filter(|r| r.present(now))
+            {
                 let Some(slot) = self.walk.get_mut(self.remaining - 1) else {
                     break;
                 };
@@ -1042,16 +1101,20 @@ impl Inventory {
             }
             return Answer::Reply(self.walk_next().unwrap_or_else(|| call.ok(&[0, 0])));
         }
-        let row = rows
-            .into_iter()
-            .find(|r| r.address == address && r.present(now));
+        let row = location(address)
+            .and_then(|(p, i)| pool.device(p, i))
+            .filter(|r| r.address == address && r.present(now));
         if call.method == INVENTORY {
-            let result = row.map_or(u16::MAX, |r| {
-                if call.service == service::UPDATE {
-                    r.address = 0;
-                }
-                address
-            });
+            let result = row.map_or(u16::MAX, |_| address);
+            if row.is_some()
+                && call.service == service::UPDATE
+                && let Some((p, i)) = location(address)
+                && let Some(port) = self.ports.get_mut(p)
+            {
+                pool.remove_device(p, i);
+                port.pending &= !(1 << i);
+                port.reads.forget(i);
+            }
             Answer::Reply(call.ok(&result.to_le_bytes()))
         } else {
             let Some(row) = row else {

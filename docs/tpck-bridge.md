@@ -403,11 +403,12 @@ to existing totals do not change generation. A walk is not an atomic sample
 of all counters.
 
 Each physical route costs 20 bytes in the [shared pool](block-cache.md).
-Maximum count assumes no cached payloads. Confirmed aliases keep independent
+Maximum count assumes no other arena occupants. Confirmed aliases keep independent
 counts. Retiring a [Normal device](presence.md) removes all of its routes.
 Raw, TX-only and other unowned rows may be reclaimed for a peer or payload;
 a mode change releases Normal ownership without clearing port totals.
-If no space is available, bus totals and existing routes keep counting.
+A new route can reclaim arena space. Membership generation changes on
+removal and insertion; port totals are independent of route eviction.
 
 ## Link timing
 

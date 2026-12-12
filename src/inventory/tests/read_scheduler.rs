@@ -69,7 +69,14 @@ fn malformed_reports_neither_discover_devices_nor_release_background_reads() {
     for data in malformed {
         observe(&mut inv, 2, 9, 24, 0x2e7, data, 0);
     }
-    assert!(!inv.ports[2].devices[23].present(0));
+    assert!(
+        !inv.traffic
+            .pool
+            .device(2, 23)
+            .copied()
+            .unwrap_or_default()
+            .present(0)
+    );
     assert!(!inv.has_reads(2));
 
     // A malformed reply did not claim the port's subnet.
@@ -131,7 +138,14 @@ fn mode_hint_bypasses_cache_age_but_temperature_alone_does_not_query_mode() {
 fn air_group_configuration_refreshes_only_the_exact_known_peer() {
     let mut inv = Inventory::new();
     observe(&mut inv, 0, 0x23, 5, 0x36a, &[0x85, 0x83], 0);
-    assert!(!inv.ports[0].devices[4].present(0));
+    assert!(
+        !inv.traffic
+            .pool
+            .device(0, 4)
+            .copied()
+            .unwrap_or_default()
+            .present(0)
+    );
     assert!(take(&mut inv, 0, 0).is_none());
     for port in [0, 1] {
         observe(
@@ -145,7 +159,15 @@ fn air_group_configuration_refreshes_only_the_exact_known_peer() {
         );
         observe(&mut inv, port, 0x23, 5, 0x2e7, &[3, 0, 7, 1, 4, 3], 0);
         observe(&mut inv, port, 0x23, 5, 0x36a, &[0xc3, 0xa3], 0);
-        assert_eq!(inv.ports[port].devices[4].cached_mode(0), Some(1));
+        assert_eq!(
+            inv.traffic
+                .pool
+                .device(port, 4)
+                .copied()
+                .unwrap_or_default()
+                .cached_mode(0),
+            Some(1)
+        );
         assert!(take(&mut inv, port, 0).is_none());
     }
     observe(&mut inv, 0, 0x2b, 5, 0x36a, &[0x85, 0x83], 0); // Another full subnet.
@@ -154,14 +176,38 @@ fn air_group_configuration_refreshes_only_the_exact_known_peer() {
     for bytes in [&[0x85, 0x83][..], &[0xe5, 0xa3, 0x99]] {
         observe(&mut inv, 0, 0x23, 5, 0x36a, bytes, 0);
     }
-    assert_eq!(inv.ports[0].devices[4].cached_mode(0), None);
-    assert_eq!(inv.ports[1].devices[4].cached_mode(0), Some(1));
+    assert_eq!(
+        inv.traffic
+            .pool
+            .device(0, 4)
+            .copied()
+            .unwrap_or_default()
+            .cached_mode(0),
+        None
+    );
+    assert_eq!(
+        inv.traffic
+            .pool
+            .device(1, 4)
+            .copied()
+            .unwrap_or_default()
+            .cached_mode(0),
+        Some(1)
+    );
     let query = [0x6d, 0x70, 0, 7, 3, 0, 0x23, 0x10, 0, 0, 0];
     assert_eq!(take(&mut inv, 0, 2), Some(query));
     assert!(take(&mut inv, 1, 2).is_none());
     observe(&mut inv, 0, 0x23, 5, 0x2e7, &[3, 0, 7, 1, 4, 5], 0);
     observe(&mut inv, 0, 0x23, 5, 0x36a, &[0x85, 0x83], 0);
-    assert_eq!(inv.ports[0].devices[4].cached_mode(0), Some(1));
+    assert_eq!(
+        inv.traffic
+            .pool
+            .device(0, 4)
+            .copied()
+            .unwrap_or_default()
+            .cached_mode(0),
+        Some(1)
+    );
     assert!(take(&mut inv, 0, 3).is_none());
     observe(&mut inv, 0, 0x23, 5, 0x36a, &[0x05, 0x85], 0); // Role only.
     assert_eq!(take(&mut inv, 0, 4), Some(query));
@@ -230,7 +276,15 @@ fn alternating_member_channels_only_read_setup_when_that_channel_changes() {
     for (mut data, demand) in [(heat, codes::demand::HEAT), (cool, codes::demand::NONE)] {
         data[3] += 1; // Only the temperature changed on this side.
         observe(&mut inv, 0, 0, 1, 0x36f, &data, 1);
-        assert_eq!(inv.ports[0].devices[0].cached_mode(1), Some(2));
+        assert_eq!(
+            inv.traffic
+                .pool
+                .device(0, 0)
+                .copied()
+                .unwrap_or_default()
+                .cached_mode(1),
+            Some(2)
+        );
         assert!(take(&mut inv, 0, 1000).is_none());
         assert_eq!(
             call(&mut inv, 0x12f, 1, &[24, 0], 1).unwrap().payload(),

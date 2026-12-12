@@ -2,6 +2,7 @@
 use crate::tn4::{self, NODE_MASK, PORT_COUNT, block, message};
 use crate::trpc::{BridgeError, Call, Reply, method, service};
 mod presence;
+mod pressure;
 mod routes;
 mod status;
 mod storage;
@@ -125,6 +126,7 @@ pub struct State {
     pub reset_notice: bool,
     used: u16,
     route_cursor: u16,
+    victim: u16,
     generation: u32,
     discoveries: u32,
     missed: u32,
@@ -154,6 +156,7 @@ impl State {
         reset_notice: false,
         used: 0,
         route_cursor: 0,
+        victim: 0,
         generation: 0,
         discoveries: 0,
         missed: 0,
@@ -222,8 +225,8 @@ impl Cache<'_> {
         }
     }
     fn forget(&mut self, port: u8, address: Option<(u8, u8)>) {
-        self.status.retire(|p| {
-            address.is_none_or(|a| a == (p.subnet, p.node())) && self.routes.includes_port(p, port)
+        self.retire_where(|p, _, routes| {
+            address.is_none_or(|a| a == (p.subnet, p.node())) && routes.includes_port(p, port)
         });
         // A confirmed alias can retire the currently selected identity on another line.
         for walk in &mut self.state.walks {
@@ -240,7 +243,7 @@ impl Cache<'_> {
             }
         }
         self.retired(removed);
-        self.store.traffic.retire(|[via, subnet, node]| {
+        self.store.inventory.traffic.retire(|[via, subnet, node]| {
             address.is_none_or(|a| a == (subnet, node))
                 && (via == port
                     || self
@@ -256,10 +259,11 @@ impl Cache<'_> {
 
     pub fn reset(&mut self) {
         self.status.clear();
+        self.store.pool_mut().clear_status();
         self.store.clear();
         self.routes.clear();
         self.state.presence.reset();
-        self.store.traffic.detach();
+        self.store.inventory.traffic.detach();
         self.state.used = 0;
         self.state.route_cursor = 0;
         self.state.reads.fill(Read::default());
@@ -271,7 +275,7 @@ impl Cache<'_> {
     }
 
     pub fn gap(&mut self, port: usize, ms: u32) {
-        self.status.gap(port, self.routes);
+        self.status_gap(port);
         self.state.presence.gap(self.routes, port, ms);
         let Some(read) = self.state.reads.get_mut(port) else {
             return;
@@ -308,7 +312,7 @@ impl Cache<'_> {
             return;
         }
         // Samples from routes that were independent until now have no common ordering.
-        self.status.retire(|p| p == via || p == home);
+        self.retire_where(|p, _, _| p == via || p == home);
         self.state.presence.merge(home, via);
         let mut removed = 0;
         for i in 0..SLOTS {
@@ -444,7 +448,7 @@ impl Cache<'_> {
             && self.heard(path, false)
             && status::eligible(method)
         {
-            self.status.observe(
+            self.observe_status(
                 self.routes.resolve(path),
                 method,
                 data,
@@ -518,7 +522,7 @@ impl Cache<'_> {
                     return None;
                 }
                 // A changed map invalidates old routes, not the new map itself.
-                self.status.observe(
+                self.observe_status(
                     self.routes.resolve(path),
                     method,
                     data,
@@ -625,7 +629,7 @@ impl Cache<'_> {
         ms: u32,
         source: Endpoint,
     ) -> Option<usize> {
-        let Some(i) = self.store.locate(key) else {
+        let Some(i) = self.block_slot(key) else {
             self.state.presence.need_space();
             self.state.missed = self.state.missed.saturating_add(1);
             self.repair_missing(key, ms);
@@ -639,11 +643,8 @@ impl Cache<'_> {
                 self.store.trust(i, true);
                 return None;
             }
-            if matches!(key.block, [0xc0 | 0xc1 | 0xd0, 0])
-                && (old_mask & 1, old_data.first()) != (mask & 1, data.first())
-            {
-                self.status.readdress_snowmelt(key.endpoint());
-            }
+            let readdress = matches!(key.block, [0xc0 | 0xc1 | 0xd0, 0])
+                && (old_mask & 1, old_data.first()) != (mask & 1, data.first());
             if trusted && asked && mask == old_mask {
                 let (changed, before, after) = logical_change(old_mask, old_data, mask, data);
                 if changed != 0 {
@@ -656,11 +657,13 @@ impl Cache<'_> {
                     });
                 }
             }
-        }
-        while self.store.put(i, key, mask, data).is_none() {
-            if self.store.traffic.reclaim_unowned() {
-                continue;
+            if readdress {
+                self.readdress_snowmelt(key.endpoint());
             }
+        }
+        let growth = data.len().saturating_sub(self.store.value_len(i));
+        if self.make_room(growth, Some(i)).is_none() || self.store.put(i, key, mask, data).is_none()
+        {
             self.state.presence.need_space();
             if exists {
                 self.store.retire(i);
@@ -719,7 +722,7 @@ impl Cache<'_> {
                     r.append(&n.to_le_bytes());
                 }
                 r.append(&[HISTORY as u8]);
-                r.append(&(self.store.traffic.pool.capacity() as u16).to_le_bytes());
+                r.append(&(self.store.pool().capacity() as u16).to_le_bytes());
                 r.append(&self.store.payload_used().to_le_bytes());
                 r.append(&[self.routes.groups(), u8::from(self.state.subscribed)]);
                 r
@@ -784,13 +787,13 @@ mod tests {
         let mut values = Values::EMPTY;
         let mut layout = Layout::EMPTY;
         let mut routes = Routes::EMPTY;
-        let mut traffic = crate::diagnostics::traffic::Traffic::EMPTY;
+        let mut inventory = crate::inventory::Inventory::new();
         f(&mut Cache {
             store: Store {
                 keys: &mut [Key::EMPTY; SLOTS],
                 values: &mut values,
                 layout: &mut layout,
-                traffic: &mut traffic,
+                inventory: &mut inventory,
             },
             routes: &mut routes,
             state: &mut state,
@@ -900,7 +903,7 @@ mod tests {
         });
     }
     #[test]
-    fn full_table_keeps_existing_values_and_reuses_retired_slots() {
+    fn full_table_admits_new_keys_and_reuses_retired_slots() {
         check(|c| {
             let put = |c: &mut Cache, id: u16, node| {
                 let [a, b] = id.to_le_bytes();
@@ -914,19 +917,21 @@ mod tests {
             for n in 0..SLOTS {
                 assert!(put(c, 0x100 + n as u16, 1).is_some());
             }
-            assert!(put(c, 0xf100, 2).is_none());
-            assert_eq!((usize::from(c.state.used), c.state.missed), (SLOTS, 1));
-            assert!(put(c, 0x100, 1).is_none());
-            assert_eq!(c.state.missed, 1);
+            let slot = put(c, 0xf100, 2).unwrap();
+            assert_eq!((usize::from(c.state.used), c.state.missed), (SLOTS, 0));
+            assert!(c.state.reset_notice);
+            assert_eq!(&c.notify(slot).payload()[15..], &[0, 0xf1, 1, 42]);
             c.forget(0, Some((1, 1)));
             assert!(c.state.reset_notice);
-            assert!(put(c, 0xf100, 2).is_some());
+            assert!(put(c, 0xf100, 2).is_none());
             assert_eq!(c.state.used, 1);
+            assert!(put(c, 0x100, 1).is_some());
         });
     }
 
     mod packed;
     mod presence;
+    mod pressure;
     mod status;
     mod warmup;
 }

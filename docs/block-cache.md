@@ -94,18 +94,42 @@ reporting off when one of several clients
 disconnects. Unchanged repeated reports produce no delta. Under UART pressure
 a resync notice replaces lost changes; the gateway never waits for a client.
 
-There are 512 block slots. Their packed payloads grow up from the start of
-a shared SRAM pool (11,008 bytes on the 482, 13,824 on the 485). Each
-[physical traffic row](tpck-bridge.md#traffic-counters) takes 20 bytes from
-the other end. `payload_capacity` is the current payload ceiling, not a
-fixed reservation. Masks and keys do not consume pool bytes. An empty-mask
-report can use a slot with no payload. Long and short reports share space.
+## Shared device storage
 
-An allocation may reclaim counter rows without a Normal owner, then request
-[whole-device verification](presence.md#checking-a-quiet-peer) under pressure.
-When all devices are recent, no unrelated row is evicted. An unstoreable replacement is removed rather
-than served stale. Ambiguous layouts, missing selectors and capacity misses
-increment `missed_reports`. A reported address move or detected identity or
+One foreground-owned SRAM arena serves all four kinds of records. It is
+19,428 bytes on either 482 and 20,732 bytes on the 485. From low addresses
+to high addresses:
+
+| Region | Cost |
+| --- | --- |
+| Configuration payloads | Exact reported body length, including zero |
+| Free | One contiguous range, usable by any region |
+| [Operating samples](status-cache.md) | 8 bytes per sample plus any path and data |
+| [Physical traffic](tpck-bridge.md#traffic-counters) | 20 bytes per route |
+| Stock-compatible inventory | 64 bytes per occupied port/node, not per possible node |
+
+A resize moves packed bytes, not host-visible indices. Removing a record
+closes the gap immediately. Offsets are relative to the containing region;
+inventory and counter removal can move the last row into the vacated row.
+The arena needs no free list, alignment holes or heap. Same-size updates
+do not compact. The interrupt handlers never access this storage.
+
+The 512 block keys, masks, lengths, status offsets, inventory index and
+per-line protocol state live outside the arena. Block and status directories
+each report `payload_capacity` as their own used bytes plus the **same**
+free range at query time. Subtract usage to find headroom; do not add
+capacities. A zero ceiling is possible when another region fills the arena.
+
+A new valid record does not wait for a quiet-device probe. For byte pressure
+the gateway reclaims unowned counters, then operating samples by priority,
+then blocks. A full slot directory reclaims its own entries. Block selection
+rotates through suspect values first, then other values and finally identity.
+A growing block keeps its slot. Evictions invalidate subscribers' snapshots.
+A missing row is unknown, not a zero or proof the device has gone away.
+See [presence](presence.md#checking-a-quiet-peer) for peer retirement.
+
+Ambiguous layouts, missing selectors and rejected reports increment
+`missed_reports`. A reported address move or detected identity or
 master-subnet change retires affected slots. A real bridge-mode change clears
 the table and subscription. Boot-lifetime counters and the bounded evidence
 history survive mode changes, but not loss of power.

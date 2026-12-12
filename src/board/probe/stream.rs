@@ -18,7 +18,7 @@ use embassy_futures::yield_now;
 use tekmar_tn4_firmware::uptime::{Sample, Uptime};
 use tekmar_tn4_firmware::{
     diagnostics,
-    inventory::{AddressMove, Answer, BlockProbe, Broadcast, Inventory, LineProbe, NormalLine},
+    inventory::{AddressMove, Answer, BlockProbe, Broadcast, Inventory, LineProbe},
     normal_read::{NormalOperation, outcome_byte},
     tn4::{
         link::Inbox,
@@ -84,7 +84,6 @@ fn raw_attempt(
 pub(crate) struct BootResources {
     receivers: &'static mut [MaybeUninit<Channel>; PORT_COUNT],
     cache: Cache<'static>,
-    inventory: &'static mut Inventory,
     moves: &'static mut heapless::Deque<AddressMove, MOVE_QUEUE_CAPACITY>,
     errors: &'static mut ErrorBook,
     reads: &'static mut [NormalOperation; PORT_COUNT],
@@ -113,10 +112,7 @@ impl BootResources {
         static mut INVENTORY: Inventory = Inventory::new();
         static mut MOVES: heapless::Deque<AddressMove, MOVE_QUEUE_CAPACITY> =
             heapless::Deque::new();
-        #[cfg_attr(not(feature = "ram-trial"), unsafe(link_section = ".bss.error_book"))]
         static mut ERRORS: ErrorBook = ErrorBook::EMPTY;
-        #[unsafe(link_section = ".bss.traffic")]
-        static mut TRAFFIC: diagnostics::traffic::Traffic = diagnostics::traffic::Traffic::EMPTY;
         #[unsafe(link_section = ".bss.normal_reads")]
         static mut READS: [NormalOperation; PORT_COUNT] =
             [const { NormalOperation::EMPTY }; PORT_COUNT];
@@ -136,13 +132,12 @@ impl BootResources {
                         keys: reset_resource(&raw mut BLOCKS),
                         values: reset_resource(&raw mut VALUES),
                         layout: reset_resource(&raw mut LAYOUT),
-                        traffic: reset_resource(&raw mut TRAFFIC),
+                        inventory: reset_resource(&raw mut INVENTORY),
                     },
                     routes: reset_resource(&raw mut ROUTES),
                     state: reset_resource(&raw mut CACHE_STATE),
                     status: reset_resource(&raw mut STATUS),
                 },
-                inventory: reset_resource(&raw mut INVENTORY),
                 moves: reset_resource(&raw mut MOVES),
                 errors: reset_resource(&raw mut ERRORS),
                 reads: reset_resource(&raw mut READS),
@@ -154,16 +149,15 @@ impl BootResources {
     }
 }
 
-fn receive_gap(cache: &mut Cache, line: &mut NormalLine, port: usize, time: Sample) {
+fn receive_gap(cache: &mut Cache, port: usize, time: Sample) {
     cache.gap(port, time.millis);
-    line.map_gap(time.seconds);
+    cache.store.inventory.line(port).map_gap(time.seconds);
 }
 
 pub(crate) async fn run(resources: BootResources) -> ! {
     let BootResources {
         receivers,
         mut cache,
-        inventory,
         moves,
         errors,
         reads,
@@ -176,7 +170,10 @@ pub(crate) async fn run(resources: BootResources) -> ! {
     let mut read_mask = 0u8;
     let mut uart = super::super::UartRx::default();
     let mut stuck = [false; PORT_COUNT];
-    inventory.set_reporting(panel.reporting_at_boot(), 0);
+    cache
+        .store
+        .inventory
+        .set_reporting(panel.reporting_at_boot(), 0);
     let bus = Capture::arm();
     let mut lines = matches::install(receivers, received, bus.initial, errors);
     bus.enable();
@@ -204,7 +201,7 @@ pub(crate) async fn run(resources: BootResources) -> ! {
         let maintenance = !raw && !reboot && last_service != Some(seconds);
         if maintenance {
             last_service = Some(seconds);
-            inventory.tick(seconds);
+            cache.store.inventory.tick(seconds);
         }
         if read_mask != 0 {
             for (port, read) in reads.iter_mut().enumerate() {
@@ -220,22 +217,22 @@ pub(crate) async fn run(resources: BootResources) -> ! {
                 continue;
             };
             if frame.overrun {
-                receive_gap(&mut cache, inventory.line(p), p, time);
+                receive_gap(&mut cache, p, time);
                 errors.line(p, LineError::CaptureOverrun, time.millis);
             }
             if frame.observed {
                 panel.observe(p);
             }
             if frame.drive_fault {
-                receive_gap(&mut cache, inventory.line(p), p, time);
+                receive_gap(&mut cache, p, time);
                 errors.line(p, LineError::ResponseDrive, time.millis);
-                inventory.line(p).sent(Outcome::EchoMismatch);
+                cache.store.inventory.line(p).sent(Outcome::EchoMismatch);
             }
             if frame.gap {
-                receive_gap(&mut cache, inventory.line(p), p, time);
+                receive_gap(&mut cache, p, time);
                 errors.line(p, LineError::EarlyStart, time.millis);
                 if !raw && !reboot && !frame.local {
-                    inventory.line(p).start_backoff();
+                    cache.store.inventory.line(p).start_backoff();
                 }
             }
             let len = usize::from(frame.len);
@@ -243,16 +240,16 @@ pub(crate) async fn run(resources: BootResources) -> ! {
                 continue;
             }
             let Some(body) = frame.bytes.get(..len) else {
-                cache.store.traffic.invalid(p);
-                receive_gap(&mut cache, inventory.line(p), p, time);
+                cache.store.inventory.traffic.invalid(p);
+                receive_gap(&mut cache, p, time);
                 errors.line(p, LineError::BadEnd, time.millis);
                 continue;
             };
             let local_echo = frame.local;
             if frame.reason != 0 {
                 if !local_echo {
-                    cache.store.traffic.invalid(p);
-                    receive_gap(&mut cache, inventory.line(p), p, time);
+                    cache.store.inventory.traffic.invalid(p);
+                    receive_gap(&mut cache, p, time);
                 }
                 let code = match frame.reason {
                     capture::invalid::STUFFING => LineError::Stuffing,
@@ -270,7 +267,7 @@ pub(crate) async fn run(resources: BootResources) -> ! {
                         out.trace(capture::INVALID, p, time.millis, parts, errors);
                     }
                     if !frame.gap && !frame.drive_fault {
-                        inventory.line(p).frame_error();
+                        cache.store.inventory.line(p).frame_error();
                     }
                 }
                 continue;
@@ -300,6 +297,7 @@ pub(crate) async fn run(resources: BootResources) -> ! {
                     );
                 }
                 if frame.flags & capture::EARLY_START == 0 {
+                    let moved = cache.observe_inventory(p, body, seconds);
                     let saved = cache.observe(p, body, time.millis, false);
                     if let Some(i) = saved
                         && cache.state.subscribed
@@ -319,7 +317,7 @@ pub(crate) async fn run(resources: BootResources) -> ! {
                     {
                         errors.line(p, LineError::NativeReadDrop, time.millis);
                     }
-                    if let Some(moved) = inventory.observe(p, body, seconds) {
+                    if let Some(moved) = moved {
                         if moves.is_full() {
                             moves.pop_front();
                             errors.host(HostError::AddressNoticeDrop, time.millis);
@@ -327,47 +325,49 @@ pub(crate) async fn run(resources: BootResources) -> ! {
                         let _ = moves.push_back(moved);
                     }
                 } else {
-                    receive_gap(&mut cache, inventory.line(p), p, time);
+                    receive_gap(&mut cache, p, time);
                 }
             }
             // Count after an address or identity change has retired the old owner.
             if !local_echo {
-                cache.store.traffic.received(p, body);
+                cache.received(p, body);
             }
         }
         timing.end_receive(crate::board::panel::now());
         for p in 0..PORT_COUNT {
             if lines[p].stuck {
                 if !stuck[p] {
-                    receive_gap(&mut cache, inventory.line(p), p, time);
+                    receive_gap(&mut cache, p, time);
                     errors.line(p, LineError::StuckDominant, time.millis);
                 }
                 stuck[p] = true;
                 if !raw {
-                    inventory.line(p).down();
+                    cache.store.inventory.line(p).down();
                 }
             } else {
                 stuck[p] = false;
             }
             let counter = INPUTS[p].timer.base() + TC;
             let t = read(counter);
-            let mut may_start =
-                raw || inventory.line(p).may_start(t, lines[p].idle) && !lines[p].recovering;
+            let mut may_start = raw
+                || cache.store.inventory.line(p).may_start(t, lines[p].idle)
+                    && !lines[p].recovering;
             if !raw && !reboot {
-                let foreground = inventory.has_command(p) || inventory.has_broadcast(p);
+                let foreground =
+                    cache.store.inventory.has_command(p) || cache.store.inventory.has_broadcast(p);
                 let read_active = read_mask & (1 << p) != 0;
                 #[cfg(feature = "485")]
                 let stock_pending = stock_queue.pending(p);
                 #[cfg(not(feature = "485"))]
                 let stock_pending = false;
                 let host_read = read_active && reads[p].queued();
-                let discovery = inventory.line(p).pending();
+                let discovery = cache.store.inventory.line(p).pending();
                 let cache_idle = !foreground
                     && !read_active
                     && !stock_pending
                     && discovery.is_none()
-                    && !inventory.has_reads(p);
-                inventory.command_expire(p, seconds);
+                    && !cache.store.inventory.has_reads(p);
+                cache.store.inventory.command_expire(p, seconds);
                 let cancel = match owner[p] {
                     NormalTx::StatusProbe | NormalTx::BlockVerify => {
                         !cache_idle || !cache.status_probe_current(p)
@@ -377,7 +377,7 @@ pub(crate) async fn run(resources: BootResources) -> ! {
                         foreground
                             || read_active
                             || stock_pending
-                            || !inventory.probe_current(probe, seconds)
+                            || !cache.store.inventory.probe_current(probe, seconds)
                     }
                     NormalTx::Idle => false,
                     #[cfg(feature = "485")]
@@ -386,8 +386,10 @@ pub(crate) async fn run(resources: BootResources) -> ! {
                         foreground || read_active || stock_pending || discovery != Some(probe)
                     }
                     NormalTx::HostOperation => foreground || !host_read,
-                    NormalTx::Setting => !inventory.command_frame_current(p),
-                    NormalTx::Broadcast(tx) => inventory.stale_broadcast(p, tx, seconds),
+                    NormalTx::Setting => !cache.store.inventory.command_frame_current(p),
+                    NormalTx::Broadcast(tx) => {
+                        cache.store.inventory.stale_broadcast(p, tx, seconds)
+                    }
                 };
                 if cancel && sending[p].queued() {
                     if lines[p].busy {
@@ -396,7 +398,7 @@ pub(crate) async fn run(resources: BootResources) -> ! {
                     } else {
                         sending[p].set(None);
                         if let NormalTx::Probe(probe) = owner[p] {
-                            inventory.defer_probe(probe, seconds);
+                            cache.store.inventory.defer_probe(probe, seconds);
                         }
                         if matches!(owner[p], NormalTx::StatusProbe) {
                             cache.status_probe_cancelled(p);
@@ -411,7 +413,7 @@ pub(crate) async fn run(resources: BootResources) -> ! {
                 {
                     // Subscribers must see older peer frames or their loss before completion.
                     out.boundary(Kind::Fence, result.payload());
-                    inventory.end_native_edit(p, seconds);
+                    cache.store.inventory.end_native_edit(p, seconds);
                     read_mask &= !(1 << p);
                 }
                 #[cfg(feature = "485")]
@@ -435,11 +437,14 @@ pub(crate) async fn run(resources: BootResources) -> ! {
                         out.enqueue(Kind::Control, tpck::TN4, &[tpck::host485::INVALID_RECORD]);
                     }
                 }
-                if (foreground || host_read || discovery.is_some() || inventory.has_reads(p))
+                if (foreground
+                    || host_read
+                    || discovery.is_some()
+                    || cache.store.inventory.has_reads(p))
                     && sending[p].empty()
                     && !lines[p].busy
                 {
-                    if let Some(req) = inventory.command_frame(p) {
+                    if let Some(req) = cache.store.inventory.command_frame(p) {
                         sending[p].set(Attempt::new(
                             &req,
                             lines[p].available,
@@ -451,14 +456,14 @@ pub(crate) async fn run(resources: BootResources) -> ! {
                         if !sending[p].empty() {
                             owner[p] = NormalTx::Setting;
                         } else {
-                            inventory.command_unavailable(p);
+                            cache.store.inventory.command_unavailable(p);
                         }
                     } else if out.can_receive()
-                        && let Some(reply) = inventory.command_reply(p)
+                        && let Some(reply) = cache.store.inventory.command_reply(p)
                     {
                         out.enqueue(Kind::Control, tpck::TRPC, reply.payload());
                     } else if let Some((tx, attempt)) =
-                        inventory.claim_broadcast(p, seconds, |tx| {
+                        cache.store.inventory.claim_broadcast(p, seconds, |tx| {
                             let req = tx.frame(p as u8)?;
                             let attempt = Attempt::new(
                                 &req,
@@ -508,7 +513,7 @@ pub(crate) async fn run(resources: BootResources) -> ! {
                         }
                     } else if !foreground
                         && !read_active
-                        && let Some(probe) = inventory.next_probe(p, time)
+                        && let Some(probe) = cache.store.inventory.next_probe(p, time)
                         && let Some(req) = Request::new(p as u8, &probe.body())
                     {
                         sending[p].set(Attempt::new(
@@ -600,7 +605,7 @@ pub(crate) async fn run(resources: BootResources) -> ! {
                 })
             {
                 match owner[p] {
-                    NormalTx::Setting => inventory.command_started(p),
+                    NormalTx::Setting => cache.store.inventory.command_started(p),
                     NormalTx::HostOperation => reads[p].started(),
                     _ => {}
                 }
@@ -620,7 +625,7 @@ pub(crate) async fn run(resources: BootResources) -> ! {
                 {
                     out.stock_native(p, attempt.body(), time, errors);
                 }
-                cache.store.traffic.transmitted(p, attempt.body(), result);
+                cache.transmitted(p, attempt.body(), result);
                 if let Some(code) = LineError::from_outcome(result) {
                     errors.line(p, code, time.millis);
                 }
@@ -646,10 +651,12 @@ pub(crate) async fn run(resources: BootResources) -> ! {
                 }
                 sending[p].set(None);
                 if !raw {
-                    inventory.line(p).sent(result);
+                    cache.store.inventory.line(p).sent(result);
                     match core::mem::replace(&mut owner[p], NormalTx::Idle) {
-                        NormalTx::Setting => inventory.command_sent(p, result),
-                        NormalTx::Probe(probe) => inventory.probe_sent(probe, time.millis),
+                        NormalTx::Setting => cache.store.inventory.command_sent(p, result),
+                        NormalTx::Probe(probe) => {
+                            cache.store.inventory.probe_sent(probe, time.millis)
+                        }
                         NormalTx::CacheRead => cache.warm_finished(p, time.millis, Some(result)),
                         NormalTx::StatusProbe
                             if matches!(result, Outcome::Ack | Outcome::NoAck) =>
@@ -657,9 +664,11 @@ pub(crate) async fn run(resources: BootResources) -> ! {
                             cache.status_probe_sent(p, time.millis)
                         }
                         NormalTx::HostOperation => reads[p].sent(result, time.millis),
-                        NormalTx::Discovery(probe) => {
-                            inventory.line(p).finished(probe, result, seconds)
-                        }
+                        NormalTx::Discovery(probe) => cache
+                            .store
+                            .inventory
+                            .line(p)
+                            .finished(probe, result, seconds),
                         _ => {}
                     }
                     continue;
@@ -709,7 +718,7 @@ pub(crate) async fn run(resources: BootResources) -> ! {
             out.enqueue(Kind::Control, tpck::TRPC, moved.report().payload());
         }
         if out.can_receive()
-            && let Some(reply) = inventory.walk_next()
+            && let Some(reply) = cache.store.inventory.walk_next()
         {
             out.enqueue(Kind::Control, tpck::TRPC, reply.payload());
         }
@@ -875,29 +884,30 @@ pub(crate) async fn run(resources: BootResources) -> ! {
                                     {
                                         line.set(None);
                                         if let NormalTx::Probe(probe) = owner[p] {
-                                            inventory.defer_probe(probe, seconds);
+                                            cache.store.inventory.defer_probe(probe, seconds);
                                         }
                                         owner[p] = NormalTx::Idle;
                                     }
                                 }
                             }
                             let busy = !moves.is_empty()
-                                || inventory.walking()
-                                || inventory.has_mode_requests()
+                                || cache.store.inventory.walking()
+                                || cache.store.inventory.has_mode_requests()
                                 || read_mask != 0
                                 || (0..PORT_COUNT).any(|p| {
                                     #[cfg(feature = "485")]
                                     if stock_queue.pending(p) {
                                         return true;
                                     }
-                                    inventory.has_command(p) || inventory.has_broadcast(p)
+                                    cache.store.inventory.has_command(p)
+                                        || cache.store.inventory.has_broadcast(p)
                                 })
                                 || occupied.contains(&true)
                                 || sending.iter().any(|line| !line.empty())
                                 || lines.iter().any(LineState::busy);
                             let reply = match (call.method, call.service, call.body) {
                                 (method::TRAFFIC_COUNTS, service::REQUEST, _) => {
-                                    cache.store.traffic.read(&call)
+                                    cache.store.inventory.traffic.read(&call)
                                 }
                                 (method::LINK_TIMING, service::REQUEST, []) => {
                                     call.ok(&timing.service())
@@ -922,7 +932,7 @@ pub(crate) async fn run(resources: BootResources) -> ! {
                                             if reset {
                                                 cache.reset();
                                                 trace_mask = 0;
-                                                inventory.reset();
+                                                cache.store.inventory.reset();
                                                 last_service = None;
                                                 panel.reset_sequence();
                                             }
@@ -948,7 +958,7 @@ pub(crate) async fn run(resources: BootResources) -> ! {
                                 ) if raw => call.error(BridgeError::WrongMode),
                                 (method::NORMAL_BLOCK_CACHE, _, _) => cache.handle(&call),
                                 (method::NORMAL_STATUS_CACHE, _, _) => {
-                                    cache.status.handle(&call, seconds)
+                                    cache.status_handle(&call, seconds)
                                 }
                                 (method::NORMAL_PRESENCE, _, _) => cache.presence_request(&call),
                                 (
@@ -971,7 +981,7 @@ pub(crate) async fn run(resources: BootResources) -> ! {
                                         if read_mask & (1 << *p) == 0
                                             && slot.heating_edit_target().is_none_or(
                                                 |(subnet, node)| {
-                                                    inventory.begin_native_mode_edit(
+                                                    cache.store.inventory.begin_native_mode_edit(
                                                         usize::from(*p),
                                                         subnet,
                                                         node,
@@ -1006,7 +1016,12 @@ pub(crate) async fn run(resources: BootResources) -> ! {
                                     service::REQUEST,
                                     [p @ 0..=LAST_PORT, subnet, node @ 1..=31],
                                 ) => {
-                                    if inventory.line(usize::from(*p)).identify(*subnet, *node) {
+                                    if cache
+                                        .store
+                                        .inventory
+                                        .line(usize::from(*p))
+                                        .identify(*subnet, *node)
+                                    {
                                         call.ok(call.body)
                                     } else {
                                         call.error(BridgeError::Busy)
@@ -1104,7 +1119,7 @@ pub(crate) async fn run(resources: BootResources) -> ! {
                                     } else if raw {
                                         call.error(BridgeError::WrongMode)
                                     } else {
-                                        match inventory.handle(&call, seconds) {
+                                        match cache.store.inventory.handle(&call, seconds) {
                                             Answer::Reply(reply) => reply,
                                             Answer::Unhandled => call.unsupported(),
                                             Answer::Silent => {
@@ -1145,7 +1160,7 @@ pub(crate) async fn run(resources: BootResources) -> ! {
         if !raw
             && !reboot
             && out.can_report()
-            && let Some(r) = cache.status.report()
+            && let Some(r) = cache.status_report()
             && !out.enqueue(Kind::Control, tpck::TRPC, r.payload())
         {
             cache.status.lost();
@@ -1174,7 +1189,7 @@ pub(crate) async fn run(resources: BootResources) -> ! {
         if !raw
             && !reboot
             && out.can_receive()
-            && let Some(reply) = inventory.next_mode_reply()
+            && let Some(reply) = cache.store.inventory.next_mode_reply()
         {
             out.enqueue(Kind::Control, tpck::TRPC, reply.payload());
         }
@@ -1188,8 +1203,8 @@ pub(crate) async fn run(resources: BootResources) -> ! {
         if !raw
             && !reboot
             && out.can_report()
-            && inventory.has_reports()
-            && let Some(report) = inventory.next_report(seconds)
+            && cache.store.inventory.has_reports()
+            && let Some(report) = cache.store.inventory.next_report(seconds)
         {
             out.enqueue(Kind::Control, tpck::TRPC, report.payload());
         }

@@ -20,7 +20,8 @@ const OPTIMUM_START_HIGH: u8 = 1 << 6;
 const WEATHER_SHUTDOWN: u8 = 1 << 7;
 
 /// Pack the last role and mode confirmation into one byte per device.
-#[derive(Clone, Copy, Default)]
+#[derive(Clone, Copy, Default, bytemuck::Pod, bytemuck::Zeroable)]
+#[repr(C)]
 pub(super) struct ModeEvidence(u8);
 
 impl ModeEvidence {
@@ -62,7 +63,8 @@ pub(super) enum Side {
     Cool,
 }
 
-#[derive(Clone, Copy, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Default, PartialEq, Eq, bytemuck::Pod, bytemuck::Zeroable)]
+#[repr(C)]
 pub(super) struct AirModeHint {
     role: u8,
     channels: [u8; 2],

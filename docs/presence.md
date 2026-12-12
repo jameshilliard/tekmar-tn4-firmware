@@ -22,10 +22,14 @@ directly. A reset starts a new directory.
 
 The shared directory has room for 31 logical sources per physical port.
 After **24 hours** of silence, the gateway checks the oldest eligible peer.
-If a directory, counter or [block cache](block-cache.md) allocation fails,
-it may also check a peer quiet for **more than 150 seconds**. These intervals
-are cache policy, not tN4 deadlines. Recent peers are not displaced to
-satisfy an allocation. A failed admission is counted, not saved as a zero.
+Under [arena or slot pressure](block-cache.md#shared-device-storage), it
+also checks peers quiet for **more than 150 seconds**. These intervals are
+cache policy, not tN4 deadlines. Reclaiming individual records does not
+require a probe or erase presence. If the presence directory itself fills,
+the oldest entry is retired immediately to admit the new peer. This is a
+capacity eviction, not evidence that a device stopped communicating.
+`cache_evictions` counts whole peers; `evicted_rows` counts block rows
+reclaimed individually or with a peer.
 
 Each line can verify one peer independently. The gateway sends a low-priority
 addressed block-zero read, waits ten seconds for any valid RX from that

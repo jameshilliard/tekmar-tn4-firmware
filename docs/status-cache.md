@@ -76,21 +76,21 @@ stays unknown or suspect until its own report arrives.
 An ACK, transmit echo, malformed report or timed-out query does not supply a
 value. In particular, an unavailable snowmelt pump word is not pump-off.
 
-The MCU has 100 status slots and a 620-byte pool. Pooled rows include
-two bytes for the source path. For up to eight snowmelt endpoints the
-path and configured address are shared; each key and its exact 16-bit
-word fit in a slot without pool space. Further endpoints use the pool.
-Every key has its own observation time and capture-gap state.
+The one-byte directory allows 255 samples, slots 0 through 254. The
+[shared arena](block-cache.md#shared-device-storage) charges 8 bytes for
+each sample header and ordinarily two path bytes plus the retained data.
+Up to eight snowmelt endpoint/address groups share path metadata, so each
+key's exact word fits in just its header. Further groups use regular
+records. Every key has its own observation time and capture-gap state.
 
-Under pressure, reclaim lower priorities first: optional snowmelt keys
-outside `19..30`, unused or disabled I/O, active I/O, other operating
-values, then network fault reports. Within a priority, prefer repeated
-unchanged values, then older observations. Equal-priority replacement
-requires an hour without an observation. Never evict a higher priority
-to admit a lower one. A scan can therefore reach the host in full but
-leave only part of the burst in RAM. Compare both counters: `missed`
-counts incoming samples that did not fit; `evictions` counts existing
-slots reclaimed under pressure. Neither counter measures bus errors.
+Under pressure, reclaim optional snowmelt keys outside `19..30` first,
+then unused or disabled I/O, active I/O, other operating values and finally
+network faults. Within each class, prefer suspect rows, then repeated
+unchanged values, then older observations. Priority selects a victim, not
+an admission threshold: even a newly observed low-priority key can displace
+an existing sample. Reusing a slot triggers a resync. `evictions` counts
+reclaimed samples; `missed` counts rejected samples. Neither measures bus
+errors.
 
 [Whole-device retirement](presence.md#checking-a-quiet-peer) clears all of
 that peer's samples. A known bus capture gap marks affected rows suspect until heard again. Confirmed address
@@ -110,7 +110,7 @@ No directory operation transmits on tN4.
 | Update `00` or `01` | Echo; disable/enable shared change reports. Do not disable on disconnect when other clients may share the link. |
 | Unsolicited Report | `01 row` for a changed value; `03` to discard the host directory and resnapshot. |
 
-Pool capacity and usage are in bytes, independent of slots. The seven
+Byte usage includes headers. Capacity adds the currently free arena bytes. The seven
 one-byte slot counts sum to `used`, in order: snowmelt, I/O, air groups
 and humidity, demand and heartbeats, plant, line services and faults,
 other.

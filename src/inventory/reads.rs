@@ -196,7 +196,7 @@ impl Inventory {
             return None;
         }
         while let Some((key, urgent)) = port.reads.take(time.millis) {
-            let Some(row) = port.devices.get(usize::from(key.node)) else {
+            let Some(row) = self.traffic.pool.device(p, usize::from(key.node)) else {
                 continue;
             };
             if row.present(time.seconds) && row.needs_probe(key.block) {
@@ -218,7 +218,11 @@ impl Inventory {
         let Some(port) = self.ports.get(usize::from(probe.port)) else {
             return false;
         };
-        let Some(row) = port.devices.get(usize::from(probe.key.node)) else {
+        let Some(row) = self
+            .traffic
+            .pool
+            .device(usize::from(probe.port), usize::from(probe.key.node))
+        else {
             return false;
         };
         row.present(now)

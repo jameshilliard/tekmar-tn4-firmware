@@ -50,7 +50,7 @@ pub struct Store<'a> {
     pub keys: &'a mut [Key; SLOTS],
     pub values: &'a mut Values,
     pub layout: &'a mut Layout,
-    pub traffic: &'a mut crate::diagnostics::traffic::Traffic,
+    pub inventory: &'a mut crate::inventory::Inventory,
 }
 
 impl Store<'_> {
@@ -76,13 +76,18 @@ impl Store<'_> {
         vacant
     }
 
+    pub(super) fn value_len(&self, i: usize) -> usize {
+        self.layout
+            .flags
+            .get(i)
+            .map_or(0, |&f| usize::from(f & LENGTH))
+    }
     pub(super) fn value(&self, i: usize) -> Option<(u8, &[u8], bool)> {
         let flags = *self.layout.flags.get(i)?;
         let start = self.layout.offset(i)?;
         Some((
             *self.values.masks.get(i)?,
-            self.traffic
-                .pool
+            self.pool()
                 .payload()
                 .get(start..)?
                 .get(..usize::from(flags & LENGTH))?,
@@ -112,21 +117,12 @@ impl Store<'_> {
         }
     }
 
-    // Validate both ends before memmove; source and destination may overlap.
-    fn slide(&mut self, from: usize, to: usize, count: usize) {
-        let bytes = self.traffic.pool.payload_mut();
-        if from != to
-            && count != 0
-            && from <= bytes.len()
-            && to <= bytes.len()
-            && count <= bytes.len() - from
-            && count <= bytes.len() - to
-        {
-            let base = bytes.as_mut_ptr();
-            // SAFETY: both count-byte ranges were checked against this one array.
-            // ptr::copy, unlike copy_nonoverlapping, permits shifting within it.
-            unsafe { core::ptr::copy(base.add(from), base.add(to), count) };
-        }
+    pub(super) fn pool(&self) -> &crate::device_pool::DevicePool {
+        &self.inventory.traffic.pool
+    }
+
+    pub(super) fn pool_mut(&mut self) -> &mut crate::device_pool::DevicePool {
+        &mut self.inventory.traffic.pool
     }
 
     pub(super) fn put(&mut self, i: usize, key: Key, mask: u8, data: &[u8]) -> Option<()> {
@@ -135,23 +131,27 @@ impl Store<'_> {
         let start = self.layout.offset(i)?;
         let used = usize::from(*self.layout.ends.last()?);
         let end = start + old;
-        if used - old + data.len() > self.traffic.pool.capacity() {
+        if used - old + data.len() > self.pool().capacity() {
             return None;
         }
         if data.len() != old {
-            self.slide(end, start + data.len(), used - end);
+            crate::device_pool::slide(
+                self.pool_mut().payload_mut(),
+                end,
+                start + data.len(),
+                used - end,
+            )?;
             for n in self.layout.ends.get_mut(i / GROUP..)? {
                 *n = *n - old as u16 + data.len() as u16;
             }
         }
-        self.traffic
-            .pool
+        self.pool_mut()
             .payload_mut()
             .get_mut(start..)?
             .get_mut(..data.len())?
             .copy_from_slice(data);
         *self.keys.get_mut(i)? = key;
-        self.traffic.pool.used = self.payload_used();
+        self.pool_mut().used = self.payload_used();
         *self.values.masks.get_mut(i)? = mask;
         *self.layout.flags.get_mut(i)? = data.len() as u8 | TRUSTED | (flags & NEEDS_WALK);
         Some(())
@@ -171,7 +171,7 @@ impl Store<'_> {
             if self.keys[i].route <= TOMBSTONE {
                 self.layout.flags[i] = 0;
             } else {
-                self.slide(src, dst, count);
+                let _ = crate::device_pool::slide(self.pool_mut().payload_mut(), src, dst, count);
                 dst += count;
             }
             src += count;
@@ -179,13 +179,13 @@ impl Store<'_> {
                 self.layout.ends[i / GROUP] = dst as u16;
             }
         }
-        self.traffic.pool.used = self.payload_used();
+        self.pool_mut().used = self.payload_used();
     }
 
     pub(super) fn clear(&mut self) {
         self.keys.fill(Key::EMPTY);
         self.layout.flags.fill(0);
         self.layout.ends.fill(0);
-        self.traffic.pool.used = 0;
+        self.pool_mut().used = 0;
     }
 }

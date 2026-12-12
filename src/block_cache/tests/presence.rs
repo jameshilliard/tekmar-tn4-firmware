@@ -70,13 +70,13 @@ fn pressure_reclaims_verified_device_identity_settings_and_counts_together() {
         report(c, 2, 0x2020, &[2]);
         assert_eq!(usize::from(c.state.used), SLOTS);
         report(c, 3, 0x3020, &[3]);
-        assert_eq!((c.state.used as usize, c.state.missed), (SLOTS, 1));
+        assert_eq!((c.state.used as usize, c.state.missed), (SLOTS, 0));
         let old = Endpoint::at(0, 1, 1);
         assert!(c.entry(Key::identity(old)).is_some());
-        assert_eq!(c.store.traffic.pool.len(), 3);
+        assert_eq!(c.store.pool().len(), 3);
         verify_absent(c, old);
-        assert_eq!(c.state.used, 1);
-        assert_eq!(c.store.traffic.pool.len(), 2);
+        assert_eq!(c.state.used, 2);
+        assert_eq!(c.store.pool().len(), 2);
         assert!(c.entry(Key::identity(old)).is_none());
         report(c, 3, 0x3020, &[3]);
         let stats = request(c, service::REQUEST, &[]);
@@ -109,7 +109,7 @@ fn a_return_without_a_wire_fault_invalidates_only_that_peers_values() {
     });
 }
 #[test]
-fn payload_pressure_and_recent_only_saturation_have_distinct_outcomes() {
+fn payload_pressure_admits_first_then_verifies_quiet_devices() {
     check(|c| {
         report(c, 2, 0x2020, &[1]);
         let slots = (crate::device_pool::BYTES - 2 * crate::device_pool::ROW - 1) / 59;
@@ -118,15 +118,16 @@ fn payload_pressure_and_recent_only_saturation_have_distinct_outcomes() {
         }
         c.presence_time(180);
         report(c, 2, 0x100, &[42; 59]);
-        assert_eq!((usize::from(c.state.used), c.state.missed), (slots + 1, 1));
+        assert_eq!((usize::from(c.state.used), c.state.missed), (slots, 0));
         verify_absent(c, Endpoint::at(0, 1, 1));
         report(c, 2, 0x100, &[42; 59]);
-        assert_eq!((c.state.used, c.state.missed), (2, 1));
+        assert_eq!(c.state.missed, 0);
+        assert!(c.state.used > 0);
     })
 }
 
 #[test]
-fn directory_saturation_never_replaces_a_recent_endpoint_and_wrap_is_not_a_return() {
+fn directory_saturation_replaces_oldest_endpoint_across_clock_wrap() {
     check(|c| {
         c.presence_time(u32::MAX - 5);
         let cap = usize::from(request(c, service::REQUEST, &[])[1]);
@@ -141,14 +142,10 @@ fn directory_saturation_never_replaces_a_recent_endpoint_and_wrap_is_not_a_retur
         c.heard(added, true);
         let stats = request(c, service::REQUEST, &[]);
         assert_eq!(stats[2] as usize, cap);
-        assert_eq!(u32::from_le_bytes(stats[11..15].try_into().unwrap()), 1);
-        c.presence_time(RETENTION_SECONDS - 1);
-        verify_absent(c, Endpoint::at(0, (cap - 1) as u8, 1));
-        c.heard(added, true);
-        let stats = request(c, service::REQUEST, &[]);
-        assert_eq!(stats[2] as usize, cap);
-        assert_eq!(u32::from_le_bytes(stats[11..15].try_into().unwrap()), 1);
-        assert!(c.presence_report().is_some());
+        assert_eq!(u32::from_le_bytes(stats[11..15].try_into().unwrap()), 0);
+        assert_eq!(u32::from_le_bytes(stats[15..19].try_into().unwrap()), 1);
+        assert_eq!(&c.presence_report().unwrap().payload()[5..6], &[3]);
+        assert_eq!(request(c, service::REQUEST, &[1, 0])[3], 0);
         assert!((0..cap).any(|i| request(c, service::REQUEST, &[1, i as u8])[3] == 255));
     })
 }
