@@ -8,13 +8,13 @@ import argparse
 import json
 import os
 import struct
-import subprocess
 import sys
 from collections import deque
 from pathlib import Path
 
 from unicorn import UC_ARCH_ARM, UC_HOOK_CODE, UC_HOOK_MEM_WRITE, UC_MODE_ARM, Uc
 from unicorn.arm_const import UC_ARM_REG_R0
+from interrupts import Interrupts
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "tools"))
 from frames import Decoder, encode
@@ -131,13 +131,9 @@ def run(path, ram, fast=False, *, board, normal_reads=False, client_script=None,
     for addr in (0x7FFFF000, 0xE002C000, 0xE01FC000, 0xE0014000):
         cpu.mem_map(addr, 0x1000)
     cpu.mem_write(0xE01FC088, struct.pack("<I", 1 << 10))
-    syms = {
-        row[2]: int(row[0], 16)
-        for line in subprocess.check_output(
-            ["arm-none-eabi-nm", path.with_suffix("")], text=True
-        ).splitlines()
-        if len(row := line.split()) == 3
-    }
+    timers = [{}, {}]
+    irq = Interrupts(cpu, path, timers, ram)
+    syms = irq.symbols
     cpu.mem_map(0x7FD00000, 8192)
     cpu.mem_write(0x7FD00000, b"\xa5" * 8192)
     def check_power(uc, access, addr, size, value, user):
@@ -153,7 +149,6 @@ def run(path, ram, fast=False, *, board, normal_reads=False, client_script=None,
     next_byte = 0
     connect_at = None
     actual = []
-    timers = [{}, {}]
     button, dip = 1 << 14, 1 << 7
     has_dip = board is FirmwareTarget.LATE_482
     saved_p07 = 0 if has_dip else dip
@@ -1757,6 +1752,10 @@ def run(path, ram, fast=False, *, board, normal_reads=False, client_script=None,
     # not a bus timing limit. The timer above and the individual wire assertions
     # bound simulated time, arbitration and ACK-slot timing independently.
     cpu.emu_start(base, 0xFFFFFFFF, count=1_200_000_000)
+    full_bus = not (normal_reads or timer_trial or warmup or baud_trial or client_script is not None)
+    irq_free = irq.check(cpu, stopped=entered, all_timers=full_bus)
+    if client_script is None:
+        print(f"ARM IRQ: {irq.entries} exceptions, untouched IRQ stack {irq_free} bytes")
     painted = bytes(cpu.mem_read(floor, top - floor))
     free = len(painted) - len(painted.lstrip(b"\xa5"))
     assert free >= 256, free

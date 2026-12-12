@@ -44,6 +44,7 @@ class ErrorReason(IntEnum):
     RAW_INVALID_DROP = 16
     TRACE_DROP = 17
     NATIVE_READ_DROP = 18
+    CAPTURE_OVERRUN = 19
     UART_OVERRUN = 0x80
     UART_PARITY = 0x81
     UART_FRAMING = 0x82

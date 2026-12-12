@@ -38,10 +38,10 @@ mod board {
     const IAP_REINVOKE_ISP: u32 = 57;
 
     // Private helpers: callers supply aligned LPC2146 peripheral registers only.
-    fn read(addr: usize) -> u32 {
+    pub(super) fn read(addr: usize) -> u32 {
         unsafe { ptr::read_volatile(addr as *const u32) }
     }
-    fn write(addr: usize, value: u32) {
+    pub(super) fn write(addr: usize, value: u32) {
         unsafe { ptr::write_volatile(addr as *mut u32, value) }
     }
 
@@ -125,7 +125,7 @@ mod board {
         }
         let command = [IAP_REINVOKE_ISP, 0, 0, 0, 0];
         let mut result = [0; 5];
-        // Startup masks IRQ/FIQ; the command tables and stack are in user RAM.
+        // Capture teardown masks IRQ/FIQ; command tables and stack are in user RAM.
         unsafe { rom_iap(command.as_ptr(), result.as_mut_ptr()) }
     }
 }

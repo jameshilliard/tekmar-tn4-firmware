@@ -14,6 +14,10 @@ core::arch::global_asm!(
 #[unsafe(no_mangle)]
 static BOOT_EXECUTOR: u8 = 0;
 
+// The shared vector table references this even with IRQs permanently masked.
+#[unsafe(no_mangle)]
+extern "C" fn poll_irq() {}
+
 #[unsafe(no_mangle)]
 extern "C" fn firmware_main() -> ! {
     loop {

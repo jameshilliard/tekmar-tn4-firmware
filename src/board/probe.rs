@@ -1,10 +1,13 @@
-//! Passive tN4 input capture. No bus output or VIC source is enabled.
+//! Timer capture at IRQ priority; all line decoding stays in the foreground.
 use super::{
     PCONP, PINSEL0,
     lpc2146::{PRESCALE_MICROSECONDS, gpio, timer},
     read, write,
 };
-use tekmar_tn4_firmware::tn4::PORT_COUNT;
+use core::{cell::Cell, future::poll_fn, task::Poll};
+use critical_section::Mutex;
+use embassy_executor::raw;
+use tekmar_tn4_firmware::tn4::{Edges, PORT_COUNT};
 
 const TIMERS: [usize; 2] = [timer::TIMER0, 0xe000_8000];
 const IR: usize = 0;
@@ -66,6 +69,49 @@ fn next_edge_flags(high: bool) -> u32 {
         }
 }
 
+static CAPTURE: Mutex<Cell<Option<raw::TaskRef>>> = Mutex::new(Cell::new(None));
+static EDGES: [Mutex<Cell<Edges>>; PORT_COUNT] =
+    [const { Mutex::new(Cell::new(Edges::EMPTY)) }; PORT_COUNT];
+
+pub(crate) fn wake_capture() {
+    // The initial spawn has already queued the first poll. Subsequent
+    // timer IRQs will poll immediately, so no extra software IRQ is needed.
+    if let Some(task) = critical_section::with(|cs| CAPTURE.borrow(cs).get()) {
+        raw::wake_task_no_pend(task);
+    }
+}
+
+pub(crate) fn capture_task(_: ()) -> impl Future<Output = ()> {
+    poll_fn(|cx| {
+        let pending = TIMERS.map(|t| read(t + IR));
+        critical_section::with(|cs| {
+            CAPTURE.borrow(cs).set(raw::try_task_from_waker(cx.waker()));
+            for (input, queue) in INPUTS.iter().zip(&EDGES) {
+                let flag = 1 << (timer::FIRST_CAPTURE_IRQ + input.channel);
+                if pending[input.timer as usize] & flag == 0 {
+                    continue;
+                }
+                let t = input.timer.base();
+                let at = input.timestamp();
+                write(t + IR, flag);
+                let shift = timer::CAPTURE_FIELD_BITS * input.channel;
+                let ccr = read(t + CCR);
+                let high = ccr & (timer::CAPTURE_RISING << shift) != 0;
+                write(
+                    t + CCR,
+                    (ccr & !(timer::CAPTURE_FIELD_MASK << shift))
+                        | (next_edge_flags(high) << shift),
+                );
+                let cell = queue.borrow(cs);
+                let mut batch = cell.get();
+                batch.push(at, high);
+                cell.set(batch);
+            }
+        });
+        Poll::<()>::Pending
+    })
+}
+
 pub struct Capture {
     mux: u32,
     power: u32,
@@ -113,6 +159,7 @@ impl Capture {
             write(t + CCR, ccr);
             write(t + TCR, timer::ENABLE);
         }
+        crate::runtime::enable();
         saved
     }
 }
@@ -122,6 +169,7 @@ pub(crate) use stream::{BootResources, run};
 
 impl Drop for Capture {
     fn drop(&mut self) {
+        crate::runtime::disable();
         for t in TIMERS {
             write(t + CCR, 0);
             write(t + TCR, 0);

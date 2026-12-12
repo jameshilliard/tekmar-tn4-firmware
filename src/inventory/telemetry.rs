@@ -444,10 +444,7 @@ impl Telemetry {
             (Side::Heat, Field::Heat, Self::HEAT, mode::COOL),
             (Side::Cool, Field::Cool, Self::COOL, mode::HEAT),
         ] {
-            if self.mode == mode::OFF
-                || self.mode == excluded_mode
-                || self.flags & attribute == 0
-            {
+            if self.mode == mode::OFF || self.mode == excluded_mode || self.flags & attribute == 0 {
                 self.dirty &= !field.mask();
                 continue;
             }

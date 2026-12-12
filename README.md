@@ -81,20 +81,26 @@ This skips an already-current build and verifies the revision after an update.
 
 ### Execution model
 
-The ARM7TDMI port uses Embassy's cooperative thread executor, ARM7 IRQ/FIQ
-critical sections and portable atomics. Reset hands the linker-placed buffers
-and a fresh Embassy task slot to the bridge once. No task can take them again.
-The bridge owns UART framing, mode changes, streaming, ROM handoff and the
-front panel. It yields to the executor after each bounded service pass.
+The ARM7TDMI port uses two Embassy executors. Reset provides each with a
+permanent task slot. The foreground bridge owns UART framing, mode changes,
+line decoding, transmission, ROM handoff and the front panel. It yields after
+each bounded service pass. A non-nested IRQ executor can preempt that work
+on its own stack. Its software wake is cleared before polling so a wake
+during a poll schedules another pass.
 
-Timer0 and Timer1 are dedicated to tN4 capture, link ACK slots and transmit
-edges. After servicing the lines the bridge checks the independent 1 MHz PWM
+Timer0 and Timer1 capture interrupts run the input task. It reads each
+latched edge time, arms the opposite polarity and queues up to four edges
+per port. The foreground takes a batch under a short critical section and
+decodes it with interrupts enabled. On overrun it discards any incomplete
+frame, flags the port for cache repair and waits for idle. Link ACKs and
+transmit edges still use foreground deadlines, not timer match interrupts.
+
+After servicing the lines the bridge checks the independent 1 MHz PWM
 counter for a panel sample, even under UART backpressure. Samples are at
 least 20 ms apart across counter wraps. A delayed pass takes one physical
-sample, not several catch-up samples. No shared timer queue or second task is
-needed. Peripheral readiness is polled rather than interrupt driven.
+sample, not several catch-up samples.
 
-The bridge snapshots completed frames from all five receivers before
+The bridge snapshots completed frames from all receivers before
 running the inventory handlers. Active transmitters are serviced after
 capture and between frame handlers; they release the line immediately on
 completion. The completion result is published after older receive records.

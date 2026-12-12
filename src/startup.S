@@ -17,9 +17,11 @@
     ldr pc, [pc, #24]
     ldr pc, [pc, #24]
     .word _start
-.rept 7
+.rept 5
     .word fault_halt
 .endr
+    .word arm7_irq
+    .word fault_halt
 
 .section .text.startup,"ax",%progbits
 .global _start
@@ -27,6 +29,9 @@
 _start:
     msr cpsr_c, #0xd3          /* Supervisor mode, IRQ and FIQ masked. */
     bl arm7_enable_mam         /* LPC214x MAM.1: before any SRAM access. */
+    msr cpsr_c, #0xd2          /* Initialize banked IRQ SP, still masked. */
+    ldr sp, =__irq_stack_top
+    msr cpsr_c, #0xd3
     ldr sp, =__stack_top
     ldr r0, =__data_load
     ldr r1, =__data_start
@@ -92,6 +97,28 @@ arm7_restore_interrupts:
     msr cpsr_c, r0
     bx lr
 .size arm7_restore_interrupts, .-arm7_restore_interrupts
+
+.global arm7_enable_irq
+.type arm7_enable_irq,%function
+arm7_enable_irq:
+    mrs r0, cpsr
+    bic r0, r0, #0x80          /* Leave FIQ masked. */
+    msr cpsr_c, r0
+    bx lr
+.size arm7_enable_irq, .-arm7_enable_irq
+
+/* Non-nested IRQ: SPSR_irq preserves the interrupted ARM/Thumb state.
+   The interrupted code has no call site, so save all caller-saved GPRs. */
+.global arm7_irq
+.type arm7_irq,%function
+arm7_irq:
+    stmdb sp!, {r0-r3, r12, lr}
+    ldr r0, =poll_irq
+    mov lr, pc
+    bx r0
+    ldmia sp!, {r0-r3, r12, lr}
+    subs pc, lr, #4
+.size arm7_irq, .-arm7_irq
 
 .global rom_iap
 .type rom_iap,%function

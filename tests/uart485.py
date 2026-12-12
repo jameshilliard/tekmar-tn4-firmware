@@ -17,6 +17,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "tools"))
 from check_image import check
 from frames import Decoder, encode
 from smoke import protected_bits
+from interrupts import Interrupts
 
 # Independent electrical oracle: RX, timer, capture channel, TX in terminal order.
 LINES = [(4, 0, 1, 28), (11, 1, 1, 13), (6, 0, 2, 22), (10, 1, 0, 17)]
@@ -38,11 +39,13 @@ def rpc(service, method, body=b""):
     return struct.pack("<BI", service, method) + body
 
 
-def run(image, ram, fast):
+def run(path, ram, fast):
+    image = path.read_bytes()
     check(image, ram=ram, target=(485, 1))
     cpu = Uc(UC_ARCH_ARM, UC_MODE_ARM)
+    if not ram:
+        cpu.mem_map(0, 96 * 1024)
     for a, n in [
-        (0, 96 * 1024),
         (0x40000000, 32768),
         (0x7FD00000, 8192),
         (0x7FFFF000, 4096),
@@ -62,6 +65,7 @@ def run(image, ram, fast):
     packets = []
     decoder = Decoder(literal_header=True)
     timers = [defaultdict(int), defaultdict(int)]
+    irq = Interrupts(cpu, path, timers, ram)
     gpio = defaultdict(int)
     direction, latch = 0, 0
     input_levels = [False] * 4
@@ -356,9 +360,10 @@ def run(image, ram, fast):
     cpu.hook_add(UC_HOOK_CODE, iap, begin=0x7FFFFFF0, end=0x7FFFFFF0)
     cpu.emu_start(base, 0x7FFFFFFC, count=160_000_000)
     assert done, (stage, now)
+    free = irq.check(cpu, stopped=True, all_timers=True)
     print(
         f"485 at {187500 if fast else 9600}: four physical RX/TX lines, stock masks, "
-        "Normal trace, extended Raw, absent port rejected and ROM handoff verified"
+        f"Normal trace, extended Raw, absent port rejected, ROM handoff; IRQ stack free {free}"
     )
 
 
@@ -368,4 +373,4 @@ if __name__ == "__main__":
     parser.add_argument("image", type=Path)
     args = parser.parse_args()
     for fast in (False, True):
-        run(args.image.read_bytes(), args.ram, fast)
+        run(args.image, args.ram, fast)

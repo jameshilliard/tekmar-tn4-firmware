@@ -45,7 +45,9 @@ SECTIONS {
         . = ALIGN(4);
         __bss_end = .;
     } > AUX
-    __stack_top = ORIGIN(RAM) + LENGTH(RAM);
+    /* ARM7 has a banked IRQ stack pointer. IRQ handlers never nest. */
+    __irq_stack_top = ORIGIN(RAM) + LENGTH(RAM);
+    __stack_top = __irq_stack_top - 384;
     ASSERT(SIZEOF(.vectors) == 64, "bad ARM7 vector table")
     ASSERT(__main_end + 2048 <= __stack_top, "not enough stack")
     /DISCARD/ : { *(.ARM.extab*) *(.eh_frame*) }

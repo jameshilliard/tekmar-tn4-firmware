@@ -28,6 +28,7 @@ pub enum LineError {
     RawInvalidDrop,
     TraceDrop,
     NativeReadDrop,
+    CaptureOverrun,
 }
 
 impl LineError {
@@ -57,7 +58,7 @@ pub enum HostError {
     UartOutputDrop,
 }
 
-const LINE_KEYS: usize = LineError::NativeReadDrop as usize - LineError::Stuffing as usize + 1;
+const LINE_KEYS: usize = LineError::CaptureOverrun as usize - LineError::Stuffing as usize + 1;
 const HOST_KEYS: usize = HostError::UartOutputDrop as usize - HostError::UartOverrun as usize + 1;
 const SOURCES: usize = HOST_SOURCE + 1;
 const KEYS: usize = HOST_SOURCE * LINE_KEYS + HOST_KEYS;

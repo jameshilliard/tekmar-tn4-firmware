@@ -1,9 +1,9 @@
 use super::super::baud::{Acquisition, Decoder};
-use super::super::lpc2146::{timer, uart0};
+use super::super::lpc2146::uart0;
 use super::super::output::{Kind, Output};
 use super::super::panel::Panel;
 use super::super::transmit::{Attempt, LineDriver};
-use super::{CCR, Capture, CaptureInput, INPUTS, IR, TC, TIMERS, next_edge_flags, read, write};
+use super::{Capture, CaptureInput, EDGES, INPUTS, TC, TIMERS, read};
 use core::mem::MaybeUninit;
 use tekmar_tn4_firmware::block_cache::{
     Cache, Key, Layout, Routes, SLOTS, State, StatusCache, Store, Values,
@@ -30,7 +30,6 @@ use tekmar_tn4_firmware::{
 pub struct Receivers<'a> {
     _capture: Capture,
     rx: &'a mut [Receiver; PORT_COUNT],
-    rising: [bool; PORT_COUNT],
 }
 
 impl<'a> Receivers<'a> {
@@ -49,38 +48,27 @@ impl<'a> Receivers<'a> {
         Self {
             // SAFETY: the loop initialized every element of this exclusive store.
             rx: unsafe { storage.assume_init_mut() },
-            rising: high.map(|level| !level),
             _capture: capture,
         }
     }
 
-    pub fn poll(&mut self, now: [u32; 2], mut report: impl FnMut(usize, Frame<'_>)) {
-        let pending = TIMERS.map(|t| read(t + IR));
-        for (port, ((input, rising), rx)) in INPUTS
+    pub fn poll(&mut self, now: [u32; 2], mut report: impl FnMut(usize, Frame<'_>)) -> u8 {
+        let mut overrun = 0;
+        for (port, ((input, queue), rx)) in INPUTS
             .iter()
-            .zip(&mut self.rising)
+            .zip(&EDGES)
             .zip(self.rx.iter_mut())
             .enumerate()
         {
-            let (timer, ch) = (input.timer, input.channel);
-            let t = timer.base();
-            let flag = 1 << (timer::FIRST_CAPTURE_IRQ + ch);
+            // Do not mask IRQs while sampling bits or handling complete frames.
+            let batch = critical_section::with(|cs| queue.borrow(cs).take());
             let mut emit = |f: Frame<'_>| report(port, f);
-            if pending[timer as usize] & flag != 0 {
-                let at = input.timestamp();
-                write(t + IR, flag);
-                let next = next_edge_flags(*rising);
-                write(
-                    t + CCR,
-                    (read(t + CCR)
-                        & !(timer::CAPTURE_FIELD_MASK << (timer::CAPTURE_FIELD_BITS * ch)))
-                        | (next << (timer::CAPTURE_FIELD_BITS * ch)),
-                );
-                rx.edge(at, *rising, &mut emit);
-                *rising = !*rising;
+            if !batch.drain(rx, &mut emit) {
+                overrun |= 1 << port;
             }
-            rx.advance(now[timer as usize], emit);
+            rx.advance(now[input.timer as usize], emit);
         }
+        overrun
     }
 }
 
@@ -333,7 +321,7 @@ pub(crate) async fn run(resources: BootResources) -> ! {
         let seconds = time.seconds;
         cache.presence_time(seconds);
         let now = TIMERS.map(|t| read(t + TC));
-        bus.poll(now, |p, frame| {
+        let overrun = bus.poll(now, |p, frame| {
             if let Some(slot) = received.get_mut(p) {
                 slot.save(frame);
             }
@@ -355,6 +343,10 @@ pub(crate) async fn run(resources: BootResources) -> ! {
             }
         }
         for (p, frame) in received.iter_mut().enumerate() {
+            if overrun & (1 << p) != 0 {
+                receive_gap(&mut cache, inventory.line(p), p, time);
+                errors.line(p, LineError::CaptureOverrun, time.millis);
+            }
             if !core::mem::take(&mut frame.observed) {
                 continue;
             }

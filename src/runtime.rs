@@ -1,10 +1,27 @@
-//! One Embassy spin executor and one permanently allocated initial task.
-use crate::application::{BootResources, run};
-use core::{future::Future, mem::MaybeUninit};
-use embassy_executor::{Executor, Spawner, raw::TaskStorage};
+//! Two Embassy priorities: foreground polling and non-nested ARM7 IRQs.
+use crate::application::{BootResources, capture_task, run};
+use core::{future::Future, mem::MaybeUninit, ptr};
+use embassy_executor::{
+    Spawner,
+    raw::{Executor, TaskStorage},
+};
+
+mod irq;
+pub(super) use irq::{disable, enable};
 
 struct Arm7;
 critical_section::set_impl!(Arm7);
+
+impl embassy_executor::pender::Pender for Arm7 {
+    fn pend(context: *mut ()) {
+        // The foreground always polls. IRQ wakes must schedule a later pass,
+        // even when the current poll itself produced the wake.
+        if !context.is_null() {
+            irq::pend();
+        }
+    }
+}
+embassy_executor::pender_impl!(Arm7);
 
 unsafe impl critical_section::Impl for Arm7 {
     unsafe fn acquire() -> u32 {
@@ -23,15 +40,14 @@ unsafe impl critical_section::Impl for Arm7 {
 
 // The async function's future is anonymous. Size its storage from the actual
 // function (including Embassy's task header), not an arbitrary task arena.
-const fn task_words<F: Future + 'static>(_: fn(BootResources) -> F) -> usize {
+const fn task_words<A, F: Future + 'static>(_: fn(A) -> F) -> usize {
     size_of::<TaskStorage<F>>().div_ceil(size_of::<u64>())
 }
 
-const ROOT_WORDS: usize = task_words(run);
 #[repr(transparent)]
-struct InitialTask([MaybeUninit<u64>; ROOT_WORDS]);
+struct InitialTask<const N: usize>([MaybeUninit<u64>; N]);
 
-impl InitialTask {
+impl<const N: usize> InitialTask<N> {
     fn spawn<F: Future + 'static>(&'static mut self, spawner: Spawner, future: impl FnOnce() -> F) {
         const {
             assert!(size_of::<TaskStorage<F>>() <= size_of::<Self>());
@@ -57,19 +73,27 @@ impl InitialTask {
 
 pub(super) struct BootExecutor {
     executor: MaybeUninit<Executor>,
-    task: InitialTask,
+    task: InitialTask<{ task_words(run) }>,
+    capture: InitialTask<{ task_words(capture_task) }>,
 }
 
 impl BootExecutor {
     pub(super) const EMPTY: Self = Self {
         executor: MaybeUninit::uninit(),
         task: InitialTask([MaybeUninit::uninit(); _]),
+        capture: InitialTask([MaybeUninit::uninit(); _]),
     };
 
     pub(super) fn start(&'static mut self, resources: BootResources) -> ! {
-        let Self { executor, task } = self;
-        executor.write(Executor::new()).run(move |spawner| {
-            task.spawn(spawner, move || run(resources));
-        })
+        // Reset owns BootExecutor once, with IRQs masked. No spawner
+        // crosses the priority boundary.
+        let spawner = unsafe { irq::start() };
+        self.capture.spawn(spawner, || capture_task(()));
+        let executor = self.executor.write(Executor::new(ptr::null_mut()));
+        self.task.spawn(executor.spawner(), || run(resources));
+        loop {
+            // Only this loop polls the foreground executor.
+            unsafe { executor.poll() }
+        }
     }
 }
