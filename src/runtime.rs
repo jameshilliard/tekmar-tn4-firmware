@@ -1,5 +1,5 @@
 //! Two Embassy priorities: foreground polling and non-nested ARM7 IRQs.
-use crate::application::{BootResources, capture_task, run};
+use crate::application::{BootResources, line_task, run};
 use core::{future::Future, mem::MaybeUninit, ptr};
 use embassy_executor::{
     Spawner,
@@ -74,21 +74,21 @@ impl<const N: usize> InitialTask<N> {
 pub(super) struct BootExecutor {
     executor: MaybeUninit<Executor>,
     task: InitialTask<{ task_words(run) }>,
-    capture: InitialTask<{ task_words(capture_task) }>,
+    lines: InitialTask<{ task_words(line_task) }>,
 }
 
 impl BootExecutor {
     pub(super) const EMPTY: Self = Self {
         executor: MaybeUninit::uninit(),
         task: InitialTask([MaybeUninit::uninit(); _]),
-        capture: InitialTask([MaybeUninit::uninit(); _]),
+        lines: InitialTask([MaybeUninit::uninit(); _]),
     };
 
     pub(super) fn start(&'static mut self, resources: BootResources) -> ! {
         // Reset owns BootExecutor once, with IRQs masked. No spawner
         // crosses the priority boundary.
         let spawner = unsafe { irq::start() };
-        self.capture.spawn(spawner, || capture_task(()));
+        self.lines.spawn(spawner, || line_task(()));
         let executor = self.executor.write(Executor::new(ptr::null_mut()));
         self.task.spawn(executor.spawner(), || run(resources));
         loop {

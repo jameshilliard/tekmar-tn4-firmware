@@ -191,6 +191,30 @@ def run(path, ram, fast=False, *, board, normal_reads=False, client_script=None,
     raw_burst = [(1 if i % 2 == 0 else 4, bytes.fromhex("12300001") + bytes([i])) for i in range(12)]
     raw_retained = []
     base_finish_at = None
+    burst_matches = 0
+    worst_boundary = 0
+
+    def match_enabled(port):
+        _, t, ch, _ = PORTS[port]
+        return timers[t].get(0x14, 0) & (1 << (3 * ch))
+
+    def five_line_stall():
+        # During a base Raw broadcast, advance to four successive half-bit
+        # deadlines while the foreground is stalled at one instruction. All
+        # five matches must be pending together on each exception entry.
+        nonlocal clock, burst_matches
+        due = [timers[t][0x18 + 4 * ch] for p, (_, t, ch, _) in enumerate(PORTS)
+               if match_enabled(p)]
+        if len(due) != len(PORTS):
+            assert not burst_matches
+            return
+        assert max(due) - min(due) < 500, due
+        clock = max(clock, max(due))
+        irq.advance(clock)
+        assert all(timers[t][0] & (1 << ch) for _, t, ch, _ in PORTS)
+        burst_matches += 1
+        if burst_matches == 4:
+            irq.before_resume = None
     master, init = bytes.fromhex("7f700000"), bytes.fromhex("7df00000")
     line_wires = {protected_bits(body) + "0" * tail: body for body in (master, init) for tail in (3, 11)}
     probe_slots = {protected_bits(body) + "00" for body in (master, init)}
@@ -350,7 +374,7 @@ def run(path, ram, fast=False, *, board, normal_reads=False, client_script=None,
 
     def gpio_write(uc, off, size, value, data):
         nonlocal pins, phase, inventory_at, jump_at, trace_resume, miss_released
-        nonlocal cache_done
+        nonlocal cache_done, worst_boundary
         if not has_dip and off in (0, 0x10):
             assert value & dip
         if off in (0x18, 0x1C, 0):
@@ -373,6 +397,10 @@ def run(path, ram, fast=False, *, board, normal_reads=False, client_script=None,
                         if exchange:
                             ack_prefixes[p].add(protected_bits(exchange[0][0]) + "00")
                 elif off in (0x18, 0x1C) and gpio[0] & tx and value & tx:
+                    if phase == "base-raw" and exchange:
+                        late = clock - drive_start[p] - len(drive_bits) * 2500
+                        assert 0 <= late < 625, (p, late)
+                        worst_boundary = max(worst_boundary, late)
                     drive_bits.append("1" if off == 0x18 else "0")
                     prefix = "".join(drive_bits)
                     peer_ack[p] = (bool(ack_prefixes[p]) and prefix in ack_prefixes[p]) or (
@@ -382,8 +410,7 @@ def run(path, ram, fast=False, *, board, normal_reads=False, client_script=None,
                     compete(p, drive_bits)
                 elif off == 0 and not value & tx and gpio[0] & tx:
                     client_rx_ready[p] = max(client_rx_ready[p], clock + PEER_TURNAROUND_US)
-                    if phase == "timing-miss" and p == TIMING_PORT:
-                        assert miss_injected and not miss_released
+                    if phase == "timing-miss" and p == TIMING_PORT and miss_injected and not miss_released:
                         assert drive_bits == ["1", "0"], drive_bits
                         miss_released = True
                         drive_bits.clear()
@@ -551,10 +578,13 @@ def run(path, ram, fast=False, *, board, normal_reads=False, client_script=None,
                 if cache_done is not None and clock >= cache_done:
                     uc.emu_stop()
                     return clock
-                if phase == "timing-miss" and driven[TIMING_PORT] and not miss_injected:
-                    # Resume the same attempt after skipping its first sample.
+                if (phase == "timing-miss" and not miss_injected
+                        and driven[TIMING_PORT] == ["1"] and match_enabled(TIMING_PORT)):
+                    # A background send or recovery pulse may be finishing
+                    # when the request is accepted. Stall at the next TX SOF.
                     clock += TIMING_STALL_US
                     miss_injected = True
+                irq.advance(clock)
                 if clock > 75_000_000:
                     raise AssertionError(("emulated bus scenario timed out", phase, actual[-4:]))
                 if phase == "client" and clock >= client_tick:
@@ -922,9 +952,10 @@ def run(path, ram, fast=False, *, board, normal_reads=False, client_script=None,
                     exchanges[3].append((GROUP_READ, None))
                     extension(15, GROUP_KEY)
             elif method == 0x544bf00f:
-                if phase == "timing-miss":
+                if phase in ("timing-query", "timing-miss"):
                     if data[0] == 4:
-                        assert data[5:] == TIMING_QUERY
+                        assert phase == "timing-query" and data[5:] == TIMING_QUERY
+                        phase = "timing-miss"
                     else:
                         assert data[0] == 2 and data[5:] == bytes([TIMING_PORT, 3, 5])
                         assert miss_injected and miss_released
@@ -1128,7 +1159,7 @@ def run(path, ram, fast=False, *, board, normal_reads=False, client_script=None,
             elif method == 0x197 and phase == "snow-inventory":
                 assert actual[-2] == (6, bytes.fromhex("0467010000 cf10"))
                 assert data == bytes.fromhex("0497010000 cf10 499d0100")
-                phase = "timing-miss"
+                phase = "timing-query"
                 extension(15, TIMING_QUERY)
             elif method == 0x544BF014:
                 assert data[0] == 4
@@ -1491,6 +1522,7 @@ def run(path, ram, fast=False, *, board, normal_reads=False, client_script=None,
                 for line in exchanges:
                     line.append((base_body, None))
                 send(0, stamp=1)  # 485 host TX timestamps must be zero.
+                irq.before_resume = five_line_stall
                 send(0x3f, base_body)
                 send(0x3f)  # Busy on at least one port; do not transmit anywhere.
                 at_line_rate()
@@ -1751,7 +1783,7 @@ def run(path, ram, fast=False, *, board, normal_reads=False, client_script=None,
     # This is a runaway-code guard (including a loop that never reads a timer),
     # not a bus timing limit. The timer above and the individual wire assertions
     # bound simulated time, arbitration and ACK-slot timing independently.
-    cpu.emu_start(base, 0xFFFFFFFF, count=1_200_000_000)
+    cpu.emu_start(base, 0xFFFFFFFF, count=1_650_000_000)
     full_bus = not (normal_reads or timer_trial or warmup or baud_trial or client_script is not None)
     irq_free = irq.check(cpu, stopped=entered, all_timers=full_bus)
     if client_script is None:
@@ -1828,6 +1860,8 @@ def run(path, ram, fast=False, *, board, normal_reads=False, client_script=None,
     assert expected_flags == observed_flags, (clock, expected_flags - observed_flags, observed_flags - expected_flags)
     assert tuple(telemetry) == TELEMETRY
     assert base_echoes == set(range(len(PORTS)))
+    assert burst_matches == 4 and irq.matches == {(t, ch) for _, t, ch, _ in PORTS}
+    print(f"Five concurrent TX lines: {burst_matches} simultaneous match rounds, max virtual boundary lag {worst_boundary} us")
     assert congestion_reports == list(range(1, TRACE_BURST + 3)), congestion_reports
     assert [b for b, _ in line_sends[2]] == [init, master]
     assert not conflicts and not interrupted and lost == {"master", "write", "raw"}

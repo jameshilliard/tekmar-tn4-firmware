@@ -78,7 +78,8 @@ even with serial reporting disabled. The stock application service
   a probe nor an ACK creates an inventory entry.
 
 Custom Normal mode starts automatic discovery and background reads one line
-at a time so concurrent sends do not compete for bit timing. A queued probe
+at a time to limit background traffic. Active senders on different lines
+have independent timer deadlines. A queued probe
 does not reserve other lines. A usable map already received satisfies the
 query without a send. A missing master map stays pending. Incomplete sends
 initially retry after one and two seconds. A complete query gives the peer

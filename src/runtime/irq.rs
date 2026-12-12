@@ -67,7 +67,7 @@ pub(crate) fn disable() {
 unsafe extern "C" fn poll_irq() {
     write(UNPEND, SOFTWARE);
     if read(STATUS) & TIMERS != 0 {
-        application::wake_capture();
+        application::wake_lines();
     }
     let executor = unsafe { &*(&raw const INTERRUPT_EXECUTOR).cast::<Executor>() };
     unsafe { executor.poll() }

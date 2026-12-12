@@ -1,12 +1,12 @@
-//! Wall-clock bounds on cooperative line service, not an instruction count.
-use crate::tn4::PORT_COUNT;
+//! Wall-clock bounds on foreground service and timer-driven half bits.
 
 const SERVICE_FIELDS: usize = 4;
 const TRANSMIT_FIELDS: usize = 4;
 pub const SERVICE_BYTES: usize = SERVICE_FIELDS * size_of::<u32>();
 pub const TRANSMIT_BYTES: usize = 1 + TRANSMIT_FIELDS * size_of::<u32>();
 
-struct TransmitTiming {
+#[derive(Clone, Copy)]
+pub struct TransmitTiming {
     poll_at: u32,
     max_poll_gap: u32,
     miss_gap: u32,
@@ -15,7 +15,7 @@ struct TransmitTiming {
 }
 
 impl TransmitTiming {
-    const EMPTY: Self = Self {
+    pub const EMPTY: Self = Self {
         poll_at: 0,
         max_poll_gap: 0,
         miss_gap: 0,
@@ -32,7 +32,6 @@ pub struct LinkTiming {
     max_receive: u32,
     max_line: u32,
     max_host: u32,
-    ports: [TransmitTiming; PORT_COUNT],
 }
 
 impl LinkTiming {
@@ -44,7 +43,6 @@ impl LinkTiming {
         max_receive: 0,
         max_line: 0,
         max_host: 0,
-        ports: [const { TransmitTiming::EMPTY }; PORT_COUNT],
     };
 
     pub fn begin_pass(&mut self, at: u32) {
@@ -65,22 +63,6 @@ impl LinkTiming {
         self.line_end = Some(at);
     }
 
-    pub fn start_transmit(&mut self, port: usize, at: u32) {
-        self.ports[port].poll_at = at;
-    }
-
-    pub fn poll_transmit(&mut self, port: usize, at: u32, missed: Option<u32>, ms: u32) {
-        let slot = &mut self.ports[port];
-        let gap = at.wrapping_sub(slot.poll_at);
-        slot.max_poll_gap = slot.max_poll_gap.max(gap);
-        slot.poll_at = at;
-        if let Some(due) = missed {
-            slot.miss_gap = gap;
-            slot.miss_late = at.wrapping_sub(due);
-            slot.miss_ms = ms;
-        }
-    }
-
     pub fn service(&self) -> [u8; SERVICE_BYTES] {
         super::pack(&[[
             self.max_pass,
@@ -91,16 +73,32 @@ impl LinkTiming {
         .map(u32::to_le_bytes)
         .as_flattened()])
     }
+}
+
+impl TransmitTiming {
+    pub fn start(&mut self, at: u32) {
+        self.poll_at = at;
+    }
+
+    pub fn service(&mut self, at: u32, missed: Option<u32>, ms: u32) {
+        let gap = at.wrapping_sub(self.poll_at);
+        self.max_poll_gap = self.max_poll_gap.max(gap);
+        self.poll_at = at;
+        if let Some(due) = missed {
+            self.miss_gap = gap;
+            self.miss_late = at.wrapping_sub(due);
+            self.miss_ms = ms;
+        }
+    }
 
     pub fn transmit(&self, port: u8) -> [u8; TRANSMIT_BYTES] {
-        let slot = &self.ports[usize::from(port)];
         super::pack(&[
             &[port],
             [
-                slot.max_poll_gap,
-                slot.miss_gap,
-                slot.miss_late,
-                slot.miss_ms,
+                self.max_poll_gap,
+                self.miss_gap,
+                self.miss_late,
+                self.miss_ms,
             ]
             .map(u32::to_le_bytes)
             .as_flattened(),
@@ -130,12 +128,12 @@ mod tests {
 
     #[test]
     fn tx_gaps_are_within_attempt_and_last_miss_survives_later_successes() {
-        let mut timing = LinkTiming::EMPTY;
-        timing.start_transmit(1, u32::MAX - 700);
-        timing.poll_transmit(1, 0x120, Some(u32::MAX - 400), 77);
-        timing.start_transmit(1, 15_000);
-        timing.poll_transmit(1, 15_005, None, 81);
-        assert_eq!(timing.transmit(0), [0; TRANSMIT_BYTES]);
+        let mut timing = TransmitTiming::EMPTY;
+        timing.start(u32::MAX - 700);
+        timing.service(0x120, Some(u32::MAX - 400), 77);
+        timing.start(15_000);
+        timing.service(15_005, None, 81);
+        assert_eq!(TransmitTiming::EMPTY.transmit(0), [0; TRANSMIT_BYTES]);
         assert_eq!(
             timing.transmit(1),
             [1, 0xdd, 3, 0, 0, 0xdd, 3, 0, 0, 0xb1, 2, 0, 0, 77, 0, 0, 0],

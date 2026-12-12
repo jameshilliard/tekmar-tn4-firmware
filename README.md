@@ -43,8 +43,10 @@ sector before erasing anything: it must be blank or covered by a verified
 custom image with an erased tail. The build checks the LPC vector checksum,
 ARM entry addresses, code read protection word, size and HEX round trip.
 `make check` exercises the parser and runs each flash image at both 9600
-and 187500 baud in the emulator. It tests all five capture/TX paths, UART
-backpressure, panel deadlines, stack headroom and the handoff to ROM.
+and 187500 baud in the emulator. It tests capture, UART backpressure, panel
+deadlines, stack headroom and the handoff to ROM. On each 482 it also
+holds the foreground still for four successive half bits while all five
+transmitters have pending timer matches, then checks the complete frames.
 Neither compilation nor emulation writes a physical device.
 
 For the **485 MCU**, `make image-485` builds the [four-port bridge](docs/485-uart.md)
@@ -83,17 +85,25 @@ This skips an already-current build and verifies the revision after an update.
 
 The ARM7TDMI port uses two Embassy executors. Reset provides each with a
 permanent task slot. The foreground bridge owns UART framing, mode changes,
-line decoding, transmission, ROM handoff and the front panel. It yields after
+line decoding, TX admission, ROM handoff and the front panel. It yields after
 each bounded service pass. A non-nested IRQ executor can preempt that work
 on its own stack. Its software wake is cleared before polling so a wake
 during a poll schedules another pass.
 
-Timer0 and Timer1 capture interrupts run the input task. It reads each
+Timer0 and Timer1 interrupts run the line task. It reads each
 latched edge time, arms the opposite polarity and queues up to four edges
 per port. The foreground takes a batch under a short critical section and
 decodes it with interrupts enabled. On overrun it discards any incomplete
-frame, flags the port for cache repair and waits for idle. Link ACKs and
-transmit edges still use foreground deadlines, not timer match interrupts.
+frame, flags the port for cache repair and waits for idle.
+
+Each physical line uses the matching CAPn and MRn channels of its timer.
+After the foreground drives SOF it transfers the existing sender slot to
+the interrupt executor. Timer matches sample the line and drive bit edges
+at 1,250 us intervals, without resetting the capture timer. Deadlines advance
+from the previous target, not from interrupt arrival. An active frame cannot
+be cancelled or replaced. The IRQ releases the pin on completion, including
+arbitration loss or a missed deadline. Incoming link ACK and recovery pulses
+remain foreground work.
 
 After servicing the lines the bridge checks the independent 1 MHz PWM
 counter for a panel sample, even under UART backpressure. Samples are at
@@ -101,9 +111,8 @@ least 20 ms apart across counter wraps. A delayed pass takes one physical
 sample, not several catch-up samples.
 
 The bridge snapshots completed frames from all receivers before
-running the inventory handlers. Active transmitters are serviced after
-capture and between frame handlers; they release the line immediately on
-completion. The completion result is published after older receive records.
+running the inventory handlers. It takes back completed sender slots and
+publishes results after older receive records.
 New frames still start later in the pass. In Normal mode, received reports
 and address changes are applied before a queued transmission can start.
 

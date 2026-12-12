@@ -293,6 +293,7 @@ def run(path, ram, fast):
         if off == 8:
             if t == 0:
                 now += 48
+                irq.advance(now)
                 cpu.mem_write(0xE0014008, struct.pack("<I", now))
                 while events and events[0][0] <= now:
                     at, p, high = events.popleft()

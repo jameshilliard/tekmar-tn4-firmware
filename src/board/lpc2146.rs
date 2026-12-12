@@ -57,6 +57,9 @@ pub mod timer {
     pub const COUNTER: usize = 0x08;
     pub const PRESCALE: usize = 0x0c;
     pub const MATCH_CONTROL: usize = 0x14;
+    pub const MATCH0: usize = 0x18;
+    pub const MATCH_FIELD_BITS: usize = 3;
+    pub const MATCH_IRQ: u32 = 1;
     pub const CAPTURE_CONTROL: usize = 0x28;
     pub const EXTERNAL_MATCH: usize = 0x3c;
     pub const MATCH_LEVELS: u32 = 0x0f;

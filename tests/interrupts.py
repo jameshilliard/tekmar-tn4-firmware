@@ -23,6 +23,9 @@ class Interrupts:
         self.soft_entries = 0
         self.repend = False
         self.timers = timers
+        self.matches = set()
+        self.before_resume = None
+        self.clock = 0
         syms = {
             row[2]: int(row[0], 16)
             for line in subprocess.check_output(
@@ -42,6 +45,23 @@ class Interrupts:
         # before it would mask interrupts. Execute the real vector at 0x18.
         at = syms["__Thumbv4ABSLongBXThunk_arm7_mask_interrupts"]
         cpu.hook_add(UC_HOOK_CODE, self.interrupt, begin=at, end=at)
+
+    def advance(self, now):
+        # Unlike the capture registers, MR0..3 latch an IRQ on equality
+        # even when the line never changes. Do not reset or stop either TC.
+        elapsed = (now - self.clock) & 0xffffffff
+        for index, regs in enumerate(self.timers):
+            enabled = regs.get(0x14, 0)
+            if not enabled:
+                continue
+            assert not enabled & ~0x249
+            for channel in range(4):
+                if enabled & (1 << (channel * 3)):
+                    due = regs[0x18 + 4 * channel]
+                    if 0 < ((due - self.clock) & 0xffffffff) <= elapsed:
+                        regs[0] = regs.get(0, 0) | (1 << channel)
+                        self.matches.add((index, channel))
+        self.clock = now
 
     def status(self):
         t0, t1 = self.timers
@@ -80,6 +100,8 @@ class Interrupts:
             raise AssertionError(hex(off))
 
     def interrupt(self, cpu, pc, size, data):
+        if self.before_resume is not None and not cpu.reg_read(UC_ARM_REG_CPSR) & MASKED:
+            self.before_resume()
         sources = self.status()
         if not sources:
             return
@@ -102,6 +124,7 @@ class Interrupts:
             assert self.sources == TIMERS | SOFT
         if stopped:
             assert not self.enabled and not self.pending
+            assert not any(timer.get(0x14) for timer in self.timers)
             assert cpu.reg_read(UC_ARM_REG_CPSR) & 0xC0 == 0xC0
         paint = bytes(cpu.mem_read(self.start, self.size))
         free = len(paint) - len(paint.lstrip(b"\xa5"))

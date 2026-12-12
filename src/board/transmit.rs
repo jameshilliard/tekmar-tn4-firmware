@@ -57,14 +57,14 @@ impl LineDriver {
     pub(super) fn drive(&mut self, high: bool) {
         write(if high { SET } else { CLR }, self.tx);
         if !self.enabled {
-            write(FIO, read(FIO) | self.tx);
+            critical_section::with(|_| write(FIO, read(FIO) | self.tx));
             self.enabled = true;
         }
     }
     fn release(&mut self) {
         if self.enabled {
             write(CLR, self.tx);
-            write(FIO, read(FIO) & !self.tx);
+            critical_section::with(|_| write(FIO, read(FIO) & !self.tx));
             self.enabled = false;
         }
     }

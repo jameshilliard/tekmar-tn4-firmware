@@ -417,11 +417,16 @@ Request `544BF014` with one of these bodies:
 
 | Request body | Response body (little endian) |
 | --- | --- |
-| Empty | Four u32 microsecond maxima: complete service pass, capture/receive and housekeeping, five-port response/transmit service, UART and host processing including executor yield. |
-| Port u8 (0..4) | Same port, then four u32: maximum gap between active TX polls (us), poll gap at last missed deadline (us), lateness at that deadline (us), uptime at the miss (ms, wraps). |
+| Empty | Four u32 microsecond maxima: complete service pass, capture/receive and housekeeping, foreground line service, UART and host processing including executor yield. |
+| Port u8 (0..4) | Same port, then four u32: maximum active half-bit service interval (us), interval at last missed deadline (us), lateness at that deadline (us), uptime at the miss (ms, wraps). |
 
 Maxima are independent high-water marks since boot; they need not be from
-the same pass. Poll gaps exclude time waiting for the line before SOF.
+the same pass. Intervals exclude waiting for the line before SOF. During
+a send, each timer match alternates between sampling the bus and driving
+the next bit. The nominal interval is 1,250 us; the interval itself is
+not lateness. The sender stops if it reaches a half-bit deadline 625 us
+or more late. A delay in the foreground service pass alone need not
+cause a missed deadline.
 Zero lateness means no missed deadline; the corresponding gap and
 timestamp are also zero. Compare the timestamp with the port's
 `TX_MISSED_TIMING` error counter. The measurements do not change the

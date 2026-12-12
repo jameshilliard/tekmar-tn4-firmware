@@ -3,6 +3,7 @@ use super::super::lpc2146::uart0;
 use super::super::output::{Kind, Output};
 use super::super::panel::Panel;
 use super::super::transmit::{Attempt, LineDriver};
+use super::matches::{self, Line};
 use super::{Capture, CaptureInput, EDGES, INPUTS, TC, TIMERS, read};
 use core::mem::MaybeUninit;
 use tekmar_tn4_firmware::block_cache::{
@@ -37,7 +38,7 @@ impl<'a> Receivers<'a> {
         let capture = Capture::arm();
         let high = INPUTS.map(|input| capture.initial & (1 << input.pin) != 0);
         // Construct each decoder at its permanent address, not a port-sized
-        // temporary array on the capture task's stack.
+        // temporary array on the foreground stack.
         let slots = storage.as_mut_ptr().cast::<Receiver>();
         for (p, level) in high.into_iter().enumerate() {
             // SAFETY: high and the array have exactly PORT_COUNT entries.
@@ -90,7 +91,7 @@ impl CapturedFrame {
     fn save(&mut self, frame: Frame<'_>) {
         self.observed = true;
         if matches!(frame.trailer, Trailer::Ack | Trailer::NoAck) {
-            // One hardware capture edge per line cannot delimit two valid frames.
+            // One edge batch per line cannot delimit two valid frames.
             let Some(dest) = self.bytes.get_mut(..frame.bytes.len()) else {
                 self.len = 0;
                 return;
@@ -130,47 +131,6 @@ impl NormalTx {
             #[cfg(feature = "485")]
             Self::StockHost => trace::STOCK_HOST,
             Self::Idle => trace::UNKNOWN_ORIGIN,
-        }
-    }
-}
-
-fn poll_attempt(
-    attempt: &mut Attempt,
-    port: usize,
-    may_start: bool,
-    ms: u32,
-    timing: &mut LinkTiming,
-) {
-    let Some(input) = INPUTS.get(port) else {
-        return;
-    };
-    let at = read(input.timer.base() + TC);
-    let deadline = attempt.deadline();
-    attempt.poll(at, may_start);
-    if let Some(due) = deadline {
-        let missed = attempt
-            .completion()
-            .is_some_and(|tx| tx.outcome == Outcome::Late);
-        timing.poll_transmit(port, at, missed.then_some(due), ms);
-    } else if attempt.started() && attempt.completion().is_none() {
-        timing.start_transmit(port, at);
-    }
-}
-
-fn poll_started(
-    sending: &mut [Option<Attempt>; PORT_COUNT],
-    response: &[LinkResponse; PORT_COUNT],
-    ms: u32,
-    timing: &mut LinkTiming,
-) {
-    // A started sender owns the pin. Do not let this pass start a queued
-    // send or consume the outcome before earlier RX records are published.
-    for (port, entry) in sending.iter_mut().enumerate() {
-        if let Some(attempt) = entry
-            && attempt.deadline().is_some()
-            && response.get(port).is_some_and(|reply| !reply.busy())
-        {
-            poll_attempt(attempt, port, false, ms, timing);
         }
     }
 }
@@ -286,6 +246,7 @@ pub(crate) async fn run(resources: BootResources) -> ! {
         out,
         sending,
     } = resources;
+    let mut sending = sending.each_mut().map(Line::new);
     let mut panel = Panel::init();
     let mut read_mask = 0u8;
     let mut uart = super::super::UartRx::default();
@@ -322,7 +283,9 @@ pub(crate) async fn run(resources: BootResources) -> ! {
                 slot.save(frame);
             }
         });
-        poll_started(sending, &response, time.millis, &mut timing);
+        for (port, line) in sending.iter_mut().enumerate() {
+            line.collect(port);
+        }
         let maintenance = !raw && !reboot && last_service != Some(seconds);
         if maintenance {
             last_service = Some(seconds);
@@ -331,8 +294,7 @@ pub(crate) async fn run(resources: BootResources) -> ! {
         if read_mask != 0 {
             for (port, read) in reads.iter_mut().enumerate() {
                 if read_mask & (1 << port) != 0
-                    && !(matches!(owner[port], NormalTx::HostOperation)
-                        && sending[port].as_ref().is_some_and(Attempt::started))
+                    && !(matches!(owner[port], NormalTx::HostOperation) && sending[port].started())
                 {
                     read.expire(time.millis);
                 }
@@ -357,9 +319,7 @@ pub(crate) async fn run(resources: BootResources) -> ! {
                 errors.line(p, LineError::BadEnd, time.millis);
                 continue;
             };
-            let local_echo = sending[p]
-                .as_ref()
-                .is_some_and(Attempt::owns_received_frame);
+            let local_echo = sending[p].owns_received_frame();
             if frame.flags & capture::ACK == 0 {
                 errors.line(p, LineError::RxNoAck, time.millis);
             }
@@ -385,11 +345,7 @@ pub(crate) async fn run(resources: BootResources) -> ! {
                     );
                 }
                 if frame.flags & capture::EARLY_START == 0 {
-                    // An RX on one port can arrive mid-bit on another. Keep
-                    // trace encoding, cache work and inventory dispatch apart.
-                    poll_started(sending, &response, time.millis, &mut timing);
                     let saved = cache.observe(p, body, time.millis, false);
-                    poll_started(sending, &response, time.millis, &mut timing);
                     if let Some(i) = saved
                         && cache.state.subscribed
                         && !cache.state.reset_notice
@@ -423,13 +379,10 @@ pub(crate) async fn run(resources: BootResources) -> ! {
             if !local_echo {
                 cache.store.traffic.received(p, body);
             }
-            // Dispatch can queue a full reply or update many devices. Do not
-            // accumulate that work across lines before servicing the pins.
-            poll_started(sending, &response, time.millis, &mut timing);
         }
         timing.end_receive(crate::board::panel::now());
         for p in 0..PORT_COUNT {
-            let listening = !reboot && !sending[p].as_ref().is_some_and(Attempt::started);
+            let listening = !reboot && !sending[p].started();
             let mut fault_at = bus.rx[p].take_drive_fault();
             if fault_at.is_some() {
                 receive_gap(&mut cache, inventory.line(p), p, time);
@@ -445,7 +398,7 @@ pub(crate) async fn run(resources: BootResources) -> ! {
                 }
             }
             if let Some(fault) = bus.rx[p].take_failure() {
-                if !sending[p].as_ref().is_some_and(Attempt::started) {
+                if !sending[p].started() {
                     cache.store.traffic.invalid(p);
                     receive_gap(&mut cache, inventory.line(p), p, time);
                 }
@@ -526,12 +479,12 @@ pub(crate) async fn run(resources: BootResources) -> ! {
                     NormalTx::Setting => !inventory.command_frame_current(p),
                     NormalTx::Broadcast(tx) => inventory.stale_broadcast(p, tx, seconds),
                 };
-                if cancel && sending[p].as_ref().is_some_and(|a| !a.started()) {
+                if cancel && sending[p].queued() {
                     if response[p].busy() {
                         // The queued sender still owns the response pin; never start its stale frame.
                         may_start = false;
                     } else {
-                        sending[p] = None;
+                        sending[p].set(None);
                         if let NormalTx::Probe(probe) = owner[p] {
                             inventory.defer_probe(probe, seconds);
                         }
@@ -554,27 +507,39 @@ pub(crate) async fn run(resources: BootResources) -> ! {
                 #[cfg(feature = "485")]
                 if !foreground
                     && !host_read
-                    && sending[p].is_none()
+                    && sending[p].empty()
                     && !response[p].busy()
                     && let Some(req) = stock_queue.take(p)
                 {
                     response_pin[p] = None;
-                    sending[p] =
-                        Attempt::new(&req, INPUTS[p].pin, t, Mode::Normal, errors, time.millis);
-                    if sending[p].is_some() {
+                    sending[p].set(Attempt::new(
+                        &req,
+                        INPUTS[p].pin,
+                        t,
+                        Mode::Normal,
+                        errors,
+                        time.millis,
+                    ));
+                    if !sending[p].empty() {
                         owner[p] = NormalTx::StockHost;
                     } else {
                         out.enqueue(Kind::Control, tpck::TN4, &[tpck::host485::INVALID_RECORD]);
                     }
                 }
                 if (foreground || host_read || discovery.is_some() || inventory.has_reads(p))
-                    && sending[p].is_none()
+                    && sending[p].empty()
                     && !response[p].busy()
                 {
                     if let Some(req) = inventory.command_frame(p) {
-                        sending[p] =
-                            Attempt::new(&req, INPUTS[p].pin, t, Mode::Normal, errors, time.millis);
-                        if sending[p].is_some() {
+                        sending[p].set(Attempt::new(
+                            &req,
+                            INPUTS[p].pin,
+                            t,
+                            Mode::Normal,
+                            errors,
+                            time.millis,
+                        ));
+                        if !sending[p].empty() {
                             owner[p] = NormalTx::Setting;
                         } else {
                             inventory.command_unavailable(p);
@@ -597,15 +562,21 @@ pub(crate) async fn run(resources: BootResources) -> ! {
                             Some((tx, attempt))
                         })
                     {
-                        sending[p] = Some(attempt);
+                        sending[p].set(Some(attempt));
                         owner[p] = NormalTx::Broadcast(tx);
                     } else if !foreground
                         && host_read
                         && let Some(req) = reads[p].frame(p as u8)
                     {
-                        sending[p] =
-                            Attempt::new(&req, INPUTS[p].pin, t, Mode::Normal, errors, time.millis);
-                        if sending[p].is_some() {
+                        sending[p].set(Attempt::new(
+                            &req,
+                            INPUTS[p].pin,
+                            t,
+                            Mode::Normal,
+                            errors,
+                            time.millis,
+                        ));
+                        if !sending[p].empty() {
                             owner[p] = NormalTx::HostOperation;
                         } else {
                             reads[p].unavailable();
@@ -615,9 +586,15 @@ pub(crate) async fn run(resources: BootResources) -> ! {
                         && let Some(probe) = discovery
                         && let Some(req) = probe.frame(p as u8)
                     {
-                        sending[p] =
-                            Attempt::new(&req, INPUTS[p].pin, t, Mode::Normal, errors, time.millis);
-                        if sending[p].is_some() {
+                        sending[p].set(Attempt::new(
+                            &req,
+                            INPUTS[p].pin,
+                            t,
+                            Mode::Normal,
+                            errors,
+                            time.millis,
+                        ));
+                        if !sending[p].empty() {
                             owner[p] = NormalTx::Discovery(probe);
                         }
                     } else if !foreground
@@ -625,19 +602,25 @@ pub(crate) async fn run(resources: BootResources) -> ! {
                         && let Some(probe) = inventory.next_probe(p, time)
                         && let Some(req) = Request::new(p as u8, &probe.body())
                     {
-                        sending[p] =
-                            Attempt::new(&req, INPUTS[p].pin, t, Mode::Normal, errors, time.millis);
-                        if sending[p].is_some() {
+                        sending[p].set(Attempt::new(
+                            &req,
+                            INPUTS[p].pin,
+                            t,
+                            Mode::Normal,
+                            errors,
+                            time.millis,
+                        ));
+                        if !sending[p].empty() {
                             owner[p] = NormalTx::Probe(probe);
                         }
                     }
                 }
                 if cache_idle
-                    && sending[p].is_none()
+                    && sending[p].empty()
                     && !response[p].busy()
                     && may_start
                     && bus.rx[p].idle()
-                    && !sending.iter().flatten().any(Attempt::started)
+                    && !sending.iter().any(Line::started)
                 {
                     // A due status slice can take one turn even during a long
                     // repair walk. Spacing leaves the other turns for blocks.
@@ -663,9 +646,15 @@ pub(crate) async fn run(resources: BootResources) -> ! {
                                 .map(|r| (r, NormalTx::BlockVerify))
                         });
                     if let Some((req, kind)) = next {
-                        sending[p] =
-                            Attempt::new(&req, INPUTS[p].pin, t, Mode::Normal, errors, time.millis);
-                        if sending[p].is_some() {
+                        sending[p].set(Attempt::new(
+                            &req,
+                            INPUTS[p].pin,
+                            t,
+                            Mode::Normal,
+                            errors,
+                            time.millis,
+                        ));
+                        if !sending[p].empty() {
                             owner[p] = kind;
                         } else if matches!(kind, NormalTx::CacheRead) {
                             cache.warm_finished(p, time.millis, None);
@@ -693,7 +682,7 @@ pub(crate) async fn run(resources: BootResources) -> ! {
                 t
             };
             if let Some(high) = response[p].poll(response_at, ack_slot) {
-                if let Some(waiting) = sending[p].as_mut() {
+                if let Some(waiting) = sending[p].attempt_mut() {
                     waiting.respond(high);
                 } else if high {
                     response_pin[p] =
@@ -704,12 +693,11 @@ pub(crate) async fn run(resources: BootResources) -> ! {
                 } else {
                     response_pin[p] = None;
                 }
-                if high && !raw && (sending[p].is_some() || response_pin[p].is_some()) {
+                if high && !raw && (!sending[p].empty() || response_pin[p].is_some()) {
                     bus.rx[p].verify_response_drive();
                 }
             }
-            // Background work on independent lines need not compete for the
-            // bit timers. A queued read never blocks a ready line or foreground TX.
+            // Pace background traffic without blocking other foreground sends.
             if matches!(
                 owner[p],
                 NormalTx::CacheRead
@@ -717,9 +705,9 @@ pub(crate) async fn run(resources: BootResources) -> ! {
                     | NormalTx::BlockVerify
                     | NormalTx::Discovery(_)
                     | NormalTx::Probe(_)
-            ) && sending[p].as_ref().is_some_and(|a| !a.started())
+            ) && sending[p].queued()
             {
-                may_start &= !sending.iter().flatten().any(Attempt::started);
+                may_start &= !sending.iter().any(Line::started);
                 if matches!(
                     owner[p],
                     NormalTx::CacheRead | NormalTx::StatusProbe | NormalTx::BlockVerify
@@ -727,22 +715,21 @@ pub(crate) async fn run(resources: BootResources) -> ! {
                     may_start &= cache.warm_quiet(p, time.millis);
                 }
             }
-            if let Some(attempt) = sending[p].as_mut() {
-                if !response[p].busy() && attempt.completion().is_none() {
-                    let queued = !attempt.started();
-                    poll_attempt(attempt, p, may_start, time.millis, &mut timing);
-                    if queued && attempt.started() {
-                        if read_mask & (1 << p) != 0 && !matches!(owner[p], NormalTx::HostOperation)
-                        {
-                            reads[p].other_send_started(attempt.body());
-                        }
-                        match owner[p] {
-                            NormalTx::Setting => inventory.command_started(p),
-                            NormalTx::HostOperation => reads[p].started(),
-                            _ => {}
-                        }
+            if !response[p].busy()
+                && sending[p].queued()
+                && sending[p].start(p, may_start, time.millis, |body| {
+                    if read_mask & (1 << p) != 0 && !matches!(owner[p], NormalTx::HostOperation) {
+                        reads[p].other_send_started(body);
                     }
+                })
+            {
+                match owner[p] {
+                    NormalTx::Setting => inventory.command_started(p),
+                    NormalTx::HostOperation => reads[p].started(),
+                    _ => {}
                 }
+            }
+            if let Some(attempt) = sending[p].attempt_mut() {
                 let Some(completion) = attempt.completion() else {
                     continue;
                 };
@@ -781,7 +768,7 @@ pub(crate) async fn run(resources: BootResources) -> ! {
                     attempt.yield_arbitration(completion.sampled_at);
                     continue;
                 }
-                sending[p] = None;
+                sending[p].set(None);
                 if !raw {
                     if let Some(at) = completion.fault_at {
                         response[p].recover(&mut bus.rx[p], at);
@@ -837,7 +824,7 @@ pub(crate) async fn run(resources: BootResources) -> ! {
         if !raw
             && !reboot
             && cache.routes_pending()
-            && !sending.iter().flatten().any(Attempt::started)
+            && !sending.iter().any(Line::started)
             && !response.iter().any(LinkResponse::busy)
             && bus.rx.iter().all(|line| line.idle())
         {
@@ -931,15 +918,19 @@ pub(crate) async fn run(resources: BootResources) -> ! {
                                 let p = usize::from(*port);
                                 let body = raw::send_body(packet.data);
                                 if !raw_extensions && *port == raw::ALL_PORTS {
-                                    if !sending.iter().any(Option::is_some)
+                                    if sending.iter().all(Line::empty)
                                         && !response.iter().any(LinkResponse::busy)
                                     {
                                         // Stage the whole broadcast before any sender can start.
                                         for (p, slot) in sending.iter_mut().enumerate() {
                                             response_pin[p] = None;
-                                            *slot = raw_attempt(p, body, errors, time.millis).ok();
-                                            if slot.is_none() {
-                                                sending.fill_with(|| None);
+                                            slot.set(
+                                                raw_attempt(p, body, errors, time.millis).ok(),
+                                            );
+                                            if slot.empty() {
+                                                for line in &mut sending {
+                                                    line.set(None);
+                                                }
                                                 break;
                                             }
                                         }
@@ -960,7 +951,7 @@ pub(crate) async fn run(resources: BootResources) -> ! {
                                             &[raw::PORT_ERROR, *port, code],
                                         );
                                     }
-                                } else if sending[p].is_none() {
+                                } else if sending[p].empty() {
                                     let attempt = if response[p].busy() {
                                         Err(raw::rejected::LINK_RESPONSE_ACTIVE)
                                     } else {
@@ -969,7 +960,7 @@ pub(crate) async fn run(resources: BootResources) -> ! {
                                     };
                                     occupied[p] = raw_extensions;
                                     match attempt {
-                                        Ok(attempt) => sending[p] = Some(attempt),
+                                        Ok(attempt) => sending[p].set(Some(attempt)),
                                         Err(reason) if raw_extensions => out.raw_result(
                                             *port,
                                             &[raw::TX_RESULT, *port, raw::status::REJECTED, reason],
@@ -986,7 +977,7 @@ pub(crate) async fn run(resources: BootResources) -> ! {
                                 )
                                 && call.service == service::UPDATE
                             {
-                                for (p, attempt) in sending.iter_mut().enumerate() {
+                                for (p, line) in sending.iter_mut().enumerate() {
                                     if !response[p].busy()
                                         && matches!(
                                             owner[p],
@@ -996,9 +987,9 @@ pub(crate) async fn run(resources: BootResources) -> ! {
                                                 | NormalTx::StatusProbe
                                                 | NormalTx::BlockVerify
                                         )
-                                        && attempt.as_ref().is_some_and(|a| !a.started())
+                                        && line.queued()
                                     {
-                                        *attempt = None;
+                                        line.set(None);
                                         if let NormalTx::Probe(probe) = owner[p] {
                                             inventory.defer_probe(probe, seconds);
                                         }
@@ -1018,7 +1009,7 @@ pub(crate) async fn run(resources: BootResources) -> ! {
                                     inventory.has_command(p) || inventory.has_broadcast(p)
                                 })
                                 || occupied.contains(&true)
-                                || sending.iter().any(Option::is_some)
+                                || sending.iter().any(|line| !line.empty())
                                 || response.iter().any(LinkResponse::busy);
                             let reply = match (call.method, call.service, call.body) {
                                 (method::TRAFFIC_COUNTS, service::REQUEST, _) => {
@@ -1028,7 +1019,7 @@ pub(crate) async fn run(resources: BootResources) -> ! {
                                     call.ok(&timing.service())
                                 }
                                 (method::LINK_TIMING, service::REQUEST, [p @ 0..=LAST_PORT]) => {
-                                    call.ok(&timing.transmit(*p))
+                                    call.ok(&matches::timing(*p).transmit(*p))
                                 }
                                 (method::LINK_TIMING, _, _) => {
                                     call.error(BridgeError::InvalidRequest)
