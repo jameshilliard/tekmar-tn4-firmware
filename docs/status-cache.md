@@ -92,8 +92,8 @@ leave only part of the burst in RAM. Compare both counters: `missed`
 counts incoming samples that did not fit; `evictions` counts existing
 slots reclaimed under pressure. Neither counter measures bus errors.
 
-A known bus
-capture gap marks affected rows suspect until heard again. Confirmed address
+[Whole-device retirement](presence.md#checking-a-quiet-peer) clears all of
+that peer's samples. A known bus capture gap marks affected rows suspect until heard again. Confirmed address
 changes retire the affected rows; changing a snowmelt group or application
 does not clear unrelated faults. Repeated identical observations refresh
 the MCU timestamp without generating a UART delta.
@@ -105,7 +105,7 @@ No directory operation transmits on tN4.
 
 | Request or update body (hex tags) | OK/Report body |
 | --- | --- |
-| Request empty | `00 capacity:u8 used:u8 generation:u64 uptime_seconds:u32 missed:u64 transmitted_reads:u64 reporting:u8 payload_capacity:u16 payload_used:u16 evictions:u64 families[7]` |
+| Request empty | `00 capacity:u8 used:u8 generation:u32 uptime_seconds:u32 missed:u32 transmitted_reads:u32 reporting:u8 payload_capacity:u16 payload_used:u16 evictions:u32 families[7]` |
 | Request `01 cursor:u8` | Echo of request, then the first occupied row at or after cursor. Echo alone ends the walk. Resume at slot + 1. |
 | Update `00` or `01` | Echo; disable/enable shared change reports. Do not disable on disconnect when other clients may share the link. |
 | Unsolicited Report | `01 row` for a changed value; `03` to discard the host directory and resnapshot. |
@@ -115,7 +115,7 @@ one-byte slot counts sum to `used`, in order: snowmelt, I/O, air groups
 and humidity, demand and heartbeats, plant, line services and faults,
 other.
 
-A row is `slot:u8 generation:u64 observed_seconds:u32 flags:u8
+A row is `slot:u8 generation:u32 observed_seconds:u32 flags:u8
 port:u8 subnet:u8 node:u8 message_id:u16 payload...`. A snowmelt row is
 normalized to one address, count 1 and one key/word; other rows carry the
 peer's payload. Bit 0 of flags marks a capture gap. Bit 1 means the last
@@ -129,7 +129,7 @@ The path can be a verified canonical route. A row is **not**
 a trace record: it has no capture direction, wire header priority, CRC or ACK.
 The timestamp is gateway uptime, not wall time.
 
-Subscribe before enumerating; reconcile deltas by generation. A queue loss,
+Subscribe before enumerating; reconcile deltas by generation modulo 2^32. A queue loss,
 retirement or superseded queued change can require a fresh snapshot. Check
 the directory generation for a lost final notification. Getting the snapshot
 does not reboot discovery, read the devices or require enabling frame trace.

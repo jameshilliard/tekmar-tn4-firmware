@@ -24,7 +24,7 @@ pub mod invalid {
 #[derive(Default)]
 pub struct PendingGap {
     ports: u8,
-    count: u64,
+    count: u32,
 }
 
 impl PendingGap {
@@ -39,11 +39,11 @@ impl PendingGap {
         self.ports != 0
     }
 
-    pub fn peek(&self) -> Option<[u8; 2 + size_of::<u64>()]> {
+    pub fn peek(&self) -> Option<[u8; 2 + size_of::<u32>()]> {
         if !self.pending() {
             return None;
         }
-        let mut body = [0; 2 + size_of::<u64>()];
+        let mut body = [0; 2 + size_of::<u32>()];
         body[..2].copy_from_slice(&[GAP, self.ports]);
         body[2..].copy_from_slice(&self.count.to_le_bytes());
         Some(body)
@@ -53,7 +53,7 @@ impl PendingGap {
         *self = Self::EMPTY;
     }
 
-    pub fn take(&mut self) -> Option<[u8; 2 + size_of::<u64>()]> {
+    pub fn take(&mut self) -> Option<[u8; 2 + size_of::<u32>()]> {
         let body = self.peek()?;
         self.clear();
         Some(body)
@@ -70,13 +70,10 @@ mod tests {
         for port in [0, 4, 0] {
             gap.lost(port);
         }
-        assert_eq!(gap.take(), Some([5, 17, 3, 0, 0, 0, 0, 0, 0, 0]));
+        assert_eq!(gap.take(), Some([5, 17, 3, 0, 0, 0]));
         assert!(gap.take().is_none());
-        gap.count = u64::MAX;
+        gap.count = u32::MAX;
         gap.lost(2);
-        assert_eq!(
-            gap.take(),
-            Some([5, 4, 255, 255, 255, 255, 255, 255, 255, 255])
-        );
+        assert_eq!(gap.take(), Some([5, 4, 255, 255, 255, 255]));
     }
 }

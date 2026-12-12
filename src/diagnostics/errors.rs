@@ -5,7 +5,7 @@ use crate::tn4::{PORT_COUNT, tx::Outcome};
 const HOST_SOURCE: usize = super::WIRE_PORTS;
 pub const GATEWAY: u8 = HOST_SOURCE as u8;
 pub const ALL_SOURCES: u8 = crate::tn4::ALL_PORTS_MASK | (1 << GATEWAY);
-pub const REPORT_BYTES: usize = 2 + size_of::<u32>() + size_of::<u64>();
+pub const REPORT_BYTES: usize = 2 + size_of::<u32>() + size_of::<u32>();
 
 #[derive(Clone, Copy)]
 #[repr(u8)]
@@ -73,7 +73,7 @@ fn first_code(source: usize) -> u8 {
 }
 
 pub struct ErrorBook {
-    counts: [u64; KEYS],
+    counts: [u32; KEYS],
     seen_ms: [u32; KEYS],
     dirty: [u32; SOURCES],
     pending_sources: u8,
@@ -105,7 +105,7 @@ impl ErrorBook {
         }
     }
 
-    fn observe(&mut self, source: usize, offset: usize, ms: u32, amount: u64) {
+    fn observe(&mut self, source: usize, offset: usize, ms: u32, amount: u32) {
         let Some(i) = source
             .checked_mul(LINE_KEYS)
             .and_then(|n| n.checked_add(offset))
@@ -137,7 +137,7 @@ impl ErrorBook {
         self.host_many(code, ms, 1);
     }
 
-    pub fn host_many(&mut self, code: HostError, ms: u32, amount: u64) {
+    pub fn host_many(&mut self, code: HostError, ms: u32, amount: u32) {
         if amount == 0 {
             return;
         }
@@ -149,7 +149,7 @@ impl ErrorBook {
         );
     }
 
-    pub fn count(&self, port: usize, code: LineError) -> u64 {
+    pub fn count(&self, port: usize, code: LineError) -> u32 {
         if port >= PORT_COUNT {
             return 0;
         }
@@ -210,7 +210,7 @@ mod tests {
         assert!(e.next_report().is_none());
         e.host_many(HostError::UartOutputDrop, 3, 7);
         e.host(HostError::UartOutputDrop, 4);
-        let expected = [5, 0x88, 4, 0, 0, 0, 8, 0, 0, 0, 0, 0, 0, 0];
+        let expected = [5, 0x88, 4, 0, 0, 0, 8, 0, 0, 0];
         assert_eq!(e.next_report(), Some(expected));
         assert_eq!(e.read(GATEWAY, 0x88), Some(expected));
         assert_eq!(e.count(PORT_COUNT, LineError::TxNoAck), 0);
@@ -224,28 +224,25 @@ mod tests {
         assert!(e.next_report().is_none());
         assert_eq!(
             e.read(1, 2).unwrap(),
-            [1, 2, 255, 255, 255, 255, 1, 0, 0, 0, 0, 0, 0, 0]
+            [1, 2, 255, 255, 255, 255, 1, 0, 0, 0]
         );
         assert!(e.read(5, 2).is_none() && e.read(1, 0x80).is_none() && e.read(6, 1).is_none());
         e.line(3, LineError::NativeReadDrop, 10);
-        assert_eq!(&e.read(3, 0x12).unwrap()[6..], &1u64.to_le_bytes());
+        assert_eq!(&e.read(3, 0x12).unwrap()[6..], &1u32.to_le_bytes());
         assert!(e.next_report().is_none());
         e.set_mask(0x23);
         assert!(e.next_report().is_none()); // Enabling is not a replay.
         e.line(1, LineError::Crc, 0);
         e.line(1, LineError::Crc, 1);
         e.host(HostError::UartParity, 2);
-        assert_eq!(
-            e.next_report().unwrap(),
-            [1, 2, 1, 0, 0, 0, 3, 0, 0, 0, 0, 0, 0, 0]
-        );
+        assert_eq!(e.next_report().unwrap(), [1, 2, 1, 0, 0, 0, 3, 0, 0, 0]);
         e.line(1, LineError::Crc, 3);
         assert_eq!(e.next_report().unwrap()[..2], [5, 0x81]);
         e.set_mask(1);
         assert!(e.next_report().is_none());
-        e.counts[0] = u64::MAX;
+        e.counts[0] = u32::MAX;
         e.line(0, LineError::Stuffing, 4);
-        assert_eq!(e.next_report().unwrap()[6..], [255; 8]);
+        assert_eq!(e.next_report().unwrap()[6..], [255; 4]);
     }
 
     #[test]
@@ -262,14 +259,11 @@ mod tests {
         assert_eq!(e.next_report().unwrap()[..2], [3, 13]);
         e.set_mask(ALL_SOURCES & !(1 << GATEWAY));
         e.set_mask(ALL_SOURCES);
-        assert_eq!(
-            e.next_report().unwrap(),
-            [0, 1, 5, 0, 0, 0, 2, 0, 0, 0, 0, 0, 0, 0],
-        );
+        assert_eq!(e.next_report().unwrap(), [0, 1, 5, 0, 0, 0, 2, 0, 0, 0],);
         assert!(e.next_report().is_none());
         assert_eq!(
             &e.read(GATEWAY, 0x87).unwrap()[2..],
-            &[4, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0]
+            &[4, 0, 0, 0, 1, 0, 0, 0]
         );
     }
 }

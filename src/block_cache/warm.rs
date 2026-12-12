@@ -461,6 +461,17 @@ impl Cache<'_> {
                 return;
             }
             w.retries = 0;
+            if key == Key::identity(key.endpoint())
+                && self.state.presence.completed(
+                    key.endpoint(),
+                    ms,
+                    matches!(outcome, Some(Outcome::Ack | Outcome::NoAck)),
+                )
+            {
+                w.pending = None;
+                w.pause(ms, BACKGROUND_REPLY_WINDOW_MS);
+                return;
+            }
             if key.node() != 0 {
                 // A directed identity read is independent of the catalog cursor.
                 if !w.verifying && key != Key::identity(key.endpoint()) {

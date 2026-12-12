@@ -13,21 +13,33 @@ recognized identity drives the [block warmup](block-cache.md#startup-acquisition
 
 After more than 150 seconds without attributable RX, the next observation
 is a **return**, not a new device. The interval is a reporting convention,
-not evidence of a disconnect. Silence alone does not drop values or cause
-polling. Address moves, conflicting identities, topology changes, and actual
-mode changes invalidate obsolete directory entries. A gateway restart or
-mode reset starts a new directory, not a durable inventory of installations.
+not evidence of a disconnect. Returning peers have their cached values
+marked for read-only verification. Address moves, conflicting identities,
+topology changes and actual mode changes invalidate obsolete entries
+directly. A reset starts a new directory.
 
-There is room for 31 logical sources per physical port in a shared directory.
-If the [block cache](block-cache.md) runs out of slots or payload bytes, it
-may reclaim settings from a different endpoint only after at least **24 hours**
-with no confirmed RX on any of its routes. This is a cache policy, not a
-property of tN4. The identity and last-heard entry remain; a returning peer
-can confirm its identity and refill its missing blocks. Subscribers receive
-a cache resync, not synthetic zero values. If the directory itself fills,
-the oldest equally quiet entry and its rows may be retired. If no entry
-qualifies, keep the active entries and count the untracked RX or unstored
-block. Reclamation is never a timer-driven purge.
+## Checking a quiet peer
+
+The shared directory has room for 31 logical sources per physical port.
+After **24 hours** of silence, the gateway checks the oldest eligible peer.
+If a directory, counter or [block cache](block-cache.md) allocation fails,
+it may also check a peer quiet for **more than 150 seconds**. These intervals
+are cache policy, not tN4 deadlines. Recent peers are not displaced to
+satisfy an allocation. A failed admission is counted, not saved as a zero.
+
+Each line can verify one peer independently. The gateway sends a low-priority
+addressed block-zero read, waits ten seconds for any valid RX from that
+peer, then waits at least a minute before a second read and ten-second
+window. A link ACK or no ACK means the request finished, not that the
+peer answered. Incomplete transmissions do not count. A known capture gap
+on a relevant route resets the evidence; peer RX on any confirmed route
+cancels verification.
+
+After two unanswered windows the gateway retires the logical device:
+identity and other blocks, operating samples, presence, aliases and their
+physical traffic counters. Port totals remain. Subscribers reconcile a
+resync against fresh directories. A later observation admits a new peer.
+This is a bounded retention policy, not proof of a physical disconnection.
 
 ## UART interface
 
@@ -35,14 +47,14 @@ Normal only, feature bit 18, tRPC method `544BF018`. All multibyte values
 are little-endian. Seconds use the boot-relative 32-bit seconds clock, not
 the shorter millisecond clock. Compute elapsed time modulo 2^32 within
 one boot. A row is `port:u8 subnet:u8 node:u8 receive_ports:u8 last_seconds:u32`.
-The mask includes the canonical port. Totals saturate at 64 bits.
+The mask includes the canonical port. Totals saturate at 32 bits; generation wraps.
 
 | Operation | Body or response |
 | --- | --- |
-| Request, empty | `00 capacity:u8 used:u8 generation:u64 uptime_seconds:u32 untracked_rx:u64 cache_evictions:u64 evicted_rows:u64 reporting:u8` |
+| Request, empty | `00 capacity:u8 used:u8 generation:u32 uptime_seconds:u32 untracked_rx:u32 cache_evictions:u32 evicted_rows:u32 reporting:u8` |
 | Request, `01 index:u8` | Echo the request, then the row if occupied. Dense indices are not stable identifiers. |
 | Update, `00` or `01` | Disable or enable shared lifecycle reporting; echoes the setting. |
-| Report | `kind:u8 generation:u64 uptime_seconds:u32`, followed by a row for new (1) or returned (2); resync (3) has no row. |
+| Report | `kind:u8 generation:u32 uptime_seconds:u32`, followed by a row for new (1) or returned (2); resync (3) has no row. |
 
 Subscribe before reading the directory. Read stats, indices zero through
 `used - 1`, then stats again; retry if the generation changed. Normal RX

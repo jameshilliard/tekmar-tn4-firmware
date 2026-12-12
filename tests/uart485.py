@@ -152,7 +152,7 @@ def run(path, ram, fast):
             next_stage("capabilities")
         elif stage == "capabilities" and reply(EXT + 11, b"\x0f", True):
             assert any(
-                k == 6 and v.startswith(rpc(4, EXT + 1, b"\7\0\4")) for k, v in packets
+                k == 6 and v.startswith(rpc(4, EXT + 1, b"\10\0\4")) for k, v in packets
             )
             assert reply(EXT + 4, image[0x100:0x134]) and reply(0x1000, bytes([0, 1]))
             call(EDIT, EDIT_KEY, True)

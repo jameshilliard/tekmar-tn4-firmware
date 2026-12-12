@@ -59,7 +59,7 @@ class HelperTest(unittest.TestCase):
         os.write(master, encode(6, bytes([3 if update else 4]) + mid + reply))
 
     def capabilities(self, master):
-        self.exchange(master, 1, bytes([7, 0, 5, 3]))
+        self.exchange(master, 1, bytes([8, 0, 5, 3]))
 
     def test_handoff(self):
         master, proc = self.start_helper("enter-isp")
@@ -94,7 +94,7 @@ class HelperTest(unittest.TestCase):
         for model, accepted in [(485, True), (482, False)]:
             with self.subTest(model=model):
                 master, proc = self.start_helper("enter-isp")
-                self.exchange(master, 1, bytes([7, 0, 0, 2]))
+                self.exchange(master, 1, bytes([8, 0, 0, 2]))
                 self.exchange(master, 4, struct.pack("<8sHH40s", b"TEKMARFW", model, 1, b"unversioned"))
                 if accepted:
                     self.exchange(master, 5, b"", update=True)
@@ -102,7 +102,7 @@ class HelperTest(unittest.TestCase):
                 self.assertEqual(proc.returncode == 0, accepted, out + err)
                 self.assertFalse(select.select([master], [], [], 0)[0])
         master, proc = self.start_helper("probe")
-        self.exchange(master, 1, bytes([7, 0, 0, 2]))
+        self.exchange(master, 1, bytes([8, 0, 0, 2]))
         proc.communicate(timeout=3)
         self.assertNotEqual(proc.returncode, 0)
         self.assertFalse(select.select([master], [], [], 0)[0])
@@ -112,7 +112,7 @@ class HelperTest(unittest.TestCase):
         self.capabilities(master)
         self.exchange(master, 4, struct.pack("<8sHH40s", b"TEKMARFW", 482, 2, b"unversioned"))
         for state in states:
-            self.exchange(master, 7, struct.pack("<2I2Q3I", *state))
+            self.exchange(master, 7, struct.pack("<7I", *state))
         out, err = proc.communicate(timeout=2)
         return proc.returncode, out + err
 
@@ -126,8 +126,8 @@ class HelperTest(unittest.TestCase):
         self.assertFalse(select.select([master], [], [], 0)[0])
 
     def test_observed_button_requires_press_release_and_indicator(self):
-        base = PanelState(1, 1, (1 << 32) - 1, 2, 7, 7, 0)
-        pressed = base._replace(inputs=3, presses=1 << 32, leds=39, pins=39)
+        base = PanelState(1, 1, (1 << 32) - 2, 2, 7, 7, 0)
+        pressed = base._replace(inputs=3, presses=(1 << 32) - 1, leds=39, pins=39)
         end = pressed._replace(inputs=1)
         status, output = self.panel_check("test", [base, pressed, end])
         self.assertEqual(status, 0, output)
@@ -172,11 +172,11 @@ class HelperTest(unittest.TestCase):
     def test_probe(self):
         master, proc = self.start_helper("probe")
         self.capabilities(master)
-        self.exchange(master, 10, bytes(68))
-        self.exchange(master, 10, struct.pack("<2I5Q5I", *range(6), (1 << 32) + 6, *range(7, 12)))
+        self.exchange(master, 10, bytes(48))
+        self.exchange(master, 10, struct.pack("<12I", *range(6), (1 << 31) + 6, *range(7, 12)))
         out, err = proc.communicate(timeout=3)
         self.assertEqual(proc.returncode, 0, err)
-        self.assertIn(b"Port 4: 4294967302 edges; last tick 11", out)
+        self.assertIn(b"Port 4: 2147483654 edges; last tick 11", out)
 
     def raw(self, master, mask=0):
         self.capabilities(master)
@@ -193,7 +193,7 @@ class HelperTest(unittest.TestCase):
         ]:
             with self.subTest(action=action):
                 master, proc = self.start_helper(action)
-                self.exchange(master, 1, bytes([7, initial, 5, 3]))
+                self.exchange(master, 1, bytes([8, initial, 5, 3]))
                 self.exchange(master, 2, selection, selection, update=True)
                 _, err = proc.communicate(timeout=3)
                 self.assertEqual(proc.returncode, 0, err)
@@ -206,11 +206,11 @@ class HelperTest(unittest.TestCase):
             self.raw(master, 1 << 3)
             packets = encode(1, bytes.fromhex("0003190000007d712342058201"), literal_header=True)
             packets += encode(1, bytes.fromhex("04021900000002010080"), literal_header=True)
-            packets += encode(1, bytes.fromhex("0512 0300000000000000"), literal_header=True)
+            packets += encode(1, bytes.fromhex("0512 03000000"), literal_header=True)
             os.write(master, packets)
             self.close_raw(master)
             for p in range(5):
-                self.exchange(master, 3, struct.pack("<BQQ", p, p, 0), bytes([p]))
+                self.exchange(master, 3, struct.pack("<BII", p, p, 0), bytes([p]))
             out, err = proc.communicate(timeout=3)
             self.assertEqual(proc.returncode, 0, err)
             self.assertEqual(target.read_bytes(), packets)

@@ -125,9 +125,9 @@ pub struct State {
     pub reset_notice: bool,
     used: u16,
     route_cursor: u16,
-    generation: u64,
-    discoveries: u64,
-    missed: u64,
+    generation: u32,
+    discoveries: u32,
+    missed: u32,
     clean_ports: u8,
 }
 
@@ -211,7 +211,7 @@ fn logical_change(
 
 impl Cache<'_> {
     fn changed(&mut self) {
-        self.state.generation = self.state.generation.saturating_add(1);
+        self.state.generation = self.state.generation.wrapping_add(1);
     }
     fn retired(&mut self, count: u16) {
         if count != 0 {
@@ -240,6 +240,13 @@ impl Cache<'_> {
             }
         }
         self.retired(removed);
+        self.store.traffic.retire(|[via, subnet, node]| {
+            address.is_none_or(|a| a == (subnet, node))
+                && (via == port
+                    || self
+                        .routes
+                        .includes_port(self.routes.resolve(Endpoint::at(via, subnet, node)), port))
+        });
         self.state.presence.forget(self.routes, port, address);
         self.routes.forget(port, address);
         if let Some(read) = self.state.reads.get_mut(usize::from(port)) {
@@ -252,6 +259,7 @@ impl Cache<'_> {
         self.store.clear();
         self.routes.clear();
         self.state.presence.reset();
+        self.store.traffic.detach();
         self.state.used = 0;
         self.state.route_cursor = 0;
         self.state.reads.fill(Read::default());
@@ -264,6 +272,7 @@ impl Cache<'_> {
 
     pub fn gap(&mut self, port: usize, ms: u32) {
         self.status.gap(port, self.routes);
+        self.state.presence.gap(self.routes, port, ms);
         let Some(read) = self.state.reads.get_mut(port) else {
             return;
         };
@@ -388,6 +397,7 @@ impl Cache<'_> {
     }
 
     pub fn expire(&mut self, ms: u32) {
+        self.check_presence(ms);
         for r in &mut self.state.reads {
             if ms.wrapping_sub(r.at) >= crate::normal_read::WINDOW_MS {
                 r.nodes = 0;
@@ -413,14 +423,6 @@ impl Cache<'_> {
         if !local && method == message::NETWORK_INIT_REQUEST && data.is_empty() {
             self.network_init(self.routes.resolve(path), ms);
         }
-        if !local && method != message::MASTER_PRESENT && status::eligible(method) {
-            self.status.observe(
-                self.routes.resolve(path),
-                method,
-                data,
-                self.state.presence.seconds(),
-            );
-        }
         if !local {
             let walk = self.state.walks.get_mut(port)?;
             walk.peer_at = ms;
@@ -439,8 +441,15 @@ impl Cache<'_> {
                 method,
                 message::MASTER_PRESENT | message::TAKING_ADDRESS | message::BLOCK_REPORT
             )
+            && self.heard(path, false)
+            && status::eligible(method)
         {
-            self.heard(path, false);
+            self.status.observe(
+                self.routes.resolve(path),
+                method,
+                data,
+                self.state.presence.seconds(),
+            );
         }
         let read = self.state.reads.get_mut(port)?;
         match (method, data) {
@@ -505,7 +514,9 @@ impl Cache<'_> {
                 while let Some(home) = self.routes.invalid_home() {
                     self.forget(home.port(), Some((home.subnet, home.node())));
                 }
-                self.heard(path, false);
+                if !self.heard(path, false) {
+                    return None;
+                }
                 // A changed map invalidates old routes, not the new map itself.
                 self.status.observe(
                     self.routes.resolve(path),
@@ -569,14 +580,17 @@ impl Cache<'_> {
                 if valid_id && node != 0 {
                     self.state.walks.get_mut(port)?.identity_reply(subnet);
                 }
-                self.heard(path, valid_id);
+                if !self.heard(path, valid_id) {
+                    self.state.missed = self.state.missed.saturating_add(1);
+                    return None;
+                }
                 self.state.clean_ports |= self.routes.ports(canonical);
                 let key = key.at(canonical);
                 let new_instances = self.newly_available(key, *mask, body);
                 let saved = self.save(key, *mask, body, asked, ms, path);
                 if valid_id
                     && node != 0
-                    && let Some(i) = saved.or_else(|| self.rewarm_slot(key))
+                    && let Some(i) = saved
                 {
                     self.schedule_identity(i, canonical);
                 } else if saved.is_some()
@@ -611,11 +625,8 @@ impl Cache<'_> {
         ms: u32,
         source: Endpoint,
     ) -> Option<usize> {
-        let Some(i) = self.store.locate(key).or_else(|| {
-            self.reclaim_quiet(key.endpoint(), false)
-                .then(|| self.store.locate(key))
-                .flatten()
-        }) else {
+        let Some(i) = self.store.locate(key) else {
+            self.state.presence.need_space();
             self.state.missed = self.state.missed.saturating_add(1);
             self.repair_missing(key, ms);
             return None;
@@ -626,7 +637,6 @@ impl Cache<'_> {
             let (old_mask, old_data, trusted) = self.store.value(i)?;
             if old_mask == mask && old_data == data {
                 self.store.trust(i, true);
-                self.has_value(key, !data.is_empty());
                 return None;
             }
             if matches!(key.block, [0xc0 | 0xc1 | 0xd0, 0])
@@ -648,9 +658,10 @@ impl Cache<'_> {
             }
         }
         while self.store.put(i, key, mask, data).is_none() {
-            if self.reclaim_quiet(key.endpoint(), true) {
+            if self.store.traffic.reclaim_unowned() {
                 continue;
             }
+            self.state.presence.need_space();
             if exists {
                 self.store.retire(i);
                 self.retired(1);
@@ -662,7 +673,6 @@ impl Cache<'_> {
         if !exists {
             self.state.used += 1;
         }
-        self.has_value(key, !data.is_empty());
         self.changed();
         if let Some(e) = evidence {
             *self.state.history.get_mut(self.state.next)? = e;
@@ -709,7 +719,7 @@ impl Cache<'_> {
                     r.append(&n.to_le_bytes());
                 }
                 r.append(&[HISTORY as u8]);
-                r.append(&(storage::VALUE_BYTES as u16).to_le_bytes());
+                r.append(&(self.store.traffic.pool.capacity() as u16).to_le_bytes());
                 r.append(&self.store.payload_used().to_le_bytes());
                 r.append(&[self.routes.groups(), u8::from(self.state.subscribed)]);
                 r
@@ -724,13 +734,13 @@ impl Cache<'_> {
             }
             (service::REQUEST, [AUDIT, age]) if usize::from(*age) < HISTORY => {
                 let mut r = call.ok(call.body);
-                if u64::from(*age) < self.state.discoveries
+                if u32::from(*age) < self.state.discoveries
                     && let Some(e) = self
                         .state
                         .history
                         .get((self.state.next + HISTORY - 1 - usize::from(*age)) % HISTORY)
                 {
-                    r.append(&(self.state.discoveries - u64::from(*age)).to_le_bytes());
+                    r.append(&(self.state.discoveries - u32::from(*age)).to_le_bytes());
                     r.append(&e.time.to_le_bytes());
                     r.append(&e.key.address());
                     r.append(&[e.key.instance, e.changed]);
@@ -774,11 +784,13 @@ mod tests {
         let mut values = Values::EMPTY;
         let mut layout = Layout::EMPTY;
         let mut routes = Routes::EMPTY;
+        let mut traffic = crate::diagnostics::traffic::Traffic::EMPTY;
         f(&mut Cache {
             store: Store {
                 keys: &mut [Key::EMPTY; SLOTS],
                 values: &mut values,
                 layout: &mut layout,
+                traffic: &mut traffic,
             },
             routes: &mut routes,
             state: &mut state,
@@ -808,13 +820,13 @@ mod tests {
             });
             assert_eq!(&record.payload()[5..7], &[AUDIT, 0]);
             let bytes = &record.payload()[7..];
-            assert_eq!(&bytes[..8], &[1, 0, 0, 0, 0, 0, 0, 0]);
-            assert_eq!(&bytes[8..19], &[0x90, 1, 0, 0, 0, 1, 2, 0x14, 0, 0, 2]);
+            assert_eq!(&bytes[..4], &[1, 0, 0, 0]);
+            assert_eq!(&bytes[4..15], &[0x90, 1, 0, 0, 0, 1, 2, 0x14, 0, 0, 2]);
             assert_eq!(
-                (&bytes[19..27], &bytes[27..35]),
+                (&bytes[15..23], &bytes[23..31]),
                 (&[0; 8][..], &[0, 1, 0, 0, 0, 0, 0, 0][..])
             );
-            assert_eq!(&c.notify(slot).payload()[16..], &[0, 1, 2, 0x14, 0, 2, 1]);
+            assert_eq!(&c.notify(slot).payload()[12..], &[0, 1, 2, 0x14, 0, 2, 1]);
             c.observe(0, &original, 450, false); // pending read was consumed
             c.observe(1, &read, 500, true);
             c.observe(0, &r(&[0x14, 0, 2, 1]), 600, false);
@@ -833,14 +845,14 @@ mod tests {
             let i = c
                 .observe(2, &frame(message::BLOCK_REPORT, 6, &data), 0, false)
                 .unwrap();
-            assert_eq!(&c.notify(i).payload()[19..], &data);
+            assert_eq!(&c.notify(i).payload()[15..], &data);
             let reply = c.handle(&Call {
                 method: method::NORMAL_BLOCK_CACHE,
                 service: service::REQUEST,
                 body: &[ROW, 0, 0],
             });
             assert_eq!(&reply.payload()[5..8], &[ROW, 0, 0]);
-            assert_eq!(&reply.payload()[21..], &data);
+            assert_eq!(&reply.payload()[17..], &data);
             for (stamp, idx) in [0x81, 0, 0x81].into_iter().enumerate() {
                 c.observe(
                     2,

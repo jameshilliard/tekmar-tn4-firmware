@@ -3,17 +3,17 @@
 from enum import IntEnum
 from struct import Struct
 
-WIRE_VERSION = 7
-PANEL = Struct("<2I2Q3I")
-CAPTURE_COUNTERS = Struct("<2I5Q5I")
-PORT_DROPS = Struct("<BQQ")
-TRACE_STATE = Struct("<B5Q")
+WIRE_VERSION = 8
+PANEL = Struct("<7I")
+CAPTURE_COUNTERS = Struct("<12I")
+PORT_DROPS = Struct("<BII")
+TRACE_STATE = Struct("<B5I")
 LINK_SERVICE_TIMING = Struct("<4I")
 PORT_TRANSMIT_TIMING = Struct("<B4I")
-ERROR_COUNTER = Struct("<BBIQ")
+ERROR_COUNTER = Struct("<BBII")
 ERROR_REPORTING_METHOD = 0x544BF00C
 LINK_TIMING_METHOD = 0x544BF014
-MAX_COUNTER = (1 << 64) - 1
+MAX_COUNTER = (1 << 32) - 1
 
 
 class ErrorSource(IntEnum):

@@ -845,7 +845,7 @@ def run(path, ram, fast=False, *, board, normal_reads=False, client_script=None,
                 read_traces.append(data)
                 return
             if data[0] == 5:
-                assert phase == "trace-congested" and data == bytes.fromhex("0501 0200000000000000")
+                assert phase == "trace-congested" and data == bytes.fromhex("0501 02000000")
                 assert [r[-3] for k, r in traces if k == 0] == list(range(1, TRACE_BURST + 1))
                 traces.append((data[0], data[1:]))
                 return
@@ -887,7 +887,7 @@ def run(path, ram, fast=False, *, board, normal_reads=False, client_script=None,
                     inject(bytes.fromhex("6e700044 14000201"), 3)
                 elif phase == "cache-delta":
                     assert data[0] == 2 and body[0] == 1
-                    assert body[11:] == bytes.fromhex("030001 14000201")
+                    assert body[7:] == bytes.fromhex("030001 14000201")
                     phase = "cache-snapshot"
                     extension(0x17, body[:3])
                 elif phase == "cache-snapshot":
@@ -896,9 +896,9 @@ def run(path, ram, fast=False, *, board, normal_reads=False, client_script=None,
                     phase = "cache-stats"
                     extension(0x17)
                 elif phase == "cache-stats":
-                    tag, capacity, used, generation, _, finds, history, pool, size, groups, on = struct.unpack("<BHH3QBHHBB", body)
+                    tag, capacity, used, generation, _, finds, history, pool, size, groups, on = struct.unpack("<BHH3IBHHBB", body)
                     assert tag == 0 and 0 < used <= capacity == 512 and generation and history and on == 1 and not finds
-                    assert 0 < size <= pool == 1856 and not groups
+                    assert 0 < size <= pool <= 11008 and not groups
                     phase = "cache-unsubscribe"
                     extension(0x17, b"\0", True)
                 else:
@@ -908,7 +908,7 @@ def run(path, ram, fast=False, *, board, normal_reads=False, client_script=None,
             elif method == 0x544bf018:
                 assert data[0] == 4
                 if phase == "presence-directory":
-                    tag, capacity, used, gen, uptime, missed, evictions, rows, subscribed = struct.unpack("<BBBQIQQQB",data[5:])
+                    tag, capacity, used, gen, uptime, missed, evictions, rows, subscribed = struct.unpack("<BBB5IB",data[5:])
                     assert tag == 0 and 0 < used <= capacity and gen and not any((missed,evictions,rows,subscribed))
                     phase = "presence-row"
                     extension(0x18,b"\1\0")
@@ -1080,40 +1080,40 @@ def run(path, ram, fast=False, *, board, normal_reads=False, client_script=None,
                 body=data[5:]
                 assert data[0]==4
                 if phase == "boot-counters":
-                    if len(body) == 57:
-                        p, rx, ack, no_ack, failed, invalid_rx, untracked, unattributed = struct.unpack("<B7Q", body)
+                    if len(body) == 29:
+                        p, rx, ack, no_ack, failed, invalid_rx, untracked, unattributed = struct.unpack("<B7I", body)
                         assert (p, rx, invalid_rx, untracked) == (1, 1, 1, 0)
                         assert no_ack >= 1 and unattributed == ack + no_ack + failed
                         boot_port_checked = True
                     else:
-                        assert len(body) == 36 and body[:2] == bytes.fromhex("0142")
-                        boot_paths[body[2]] = (body[3], *struct.unpack_from("<4Q", body, 4))
+                        assert len(body) == 20 and body[:2] == bytes.fromhex("0142")
+                        boot_paths[body[2]] = (body[3], *struct.unpack_from("<4I", body, 4))
                         if len(boot_paths) == 2:
                             # The CRC failure belongs to the port, never to a guessed peer.
                             assert boot_paths == {3: (1, 1, 0, 0, 0), 4: (0, 0, 0, 0, 0)}
                             phase = "cache-subscribe"
                             extension(0x17, b"\1", True)
-                elif len(body)==4:
-                    capacity,used=struct.unpack("<HH",body)
-                    assert 0<used<=capacity
-                elif len(body)==57:
-                    port,rx,acked,no_ack,failed,invalid_count,_,_=struct.unpack("<B7Q",body)
+                elif len(body)==8:
+                    capacity,used,generation=struct.unpack("<HHI",body)
+                    assert 0<used<=capacity and generation
+                elif len(body)==29:
+                    port,rx,acked,no_ack,failed,invalid_count,_,_=struct.unpack("<B7I",body)
                     assert port==0 and rx and acked and invalid_count
                 elif body[:4] == bytes.fromhex("00ab1801"):
-                    stage_counts.append(struct.unpack_from("<4Q", body, 4))
+                    stage_counts.append(struct.unpack_from("<4I", body, 4))
                 else:
-                    assert len(body)==36 and body[:4]==bytes.fromhex("00001801")
-                    assert sum(struct.unpack_from("<4Q",body,4))>0
+                    assert len(body)==20 and body[:4]==bytes.fromhex("00001801")
+                    assert sum(struct.unpack_from("<4I",body,4))>0
                 actual.pop()
             elif method == 0x544bf00c:
                 if data[0] == 2:
                     assert phase != "base-raw", "unsolicited extension in 485 base mode"
-                    source, code, ms, count = struct.unpack("<BBIQ", data[5:])
+                    source, code, ms, count = struct.unpack("<BBII", data[5:])
                     assert source in (2, 5) and count > 0
                     error_reports.append((raw_mode, source, code, ms, count))
                     actual.pop()  # independent of the ordinary reply ordering assertions
                 elif data[0] == 4 and len(data[5:]) != 1:
-                    error_reads.append(struct.unpack("<BBIQ", data[5:]))
+                    error_reads.append(struct.unpack("<BBII", data[5:]))
                 else:
                     error_masks.append((data[0], data[5:]))
                     if data[0] == 3 and data[5:] == b"\x24":
@@ -1170,15 +1170,15 @@ def run(path, ram, fast=False, *, board, normal_reads=False, client_script=None,
                         ("normal-stage", b"\x08"), ("normal-discover", b"\x00"),
                     )
                 elif data[0] == 4 and phase == "trace-congested":
-                    assert data[5:] == b"\x01" + struct.pack("<5Q", 2, 0, 0, 0, 0)
+                    assert data[5:] == b"\x01" + struct.pack("<5I", 2, 0, 0, 0, 0)
                     assert (6, bytes.fromhex("0407010000 0c00")) in actual
                     assert [r[-3] for k, r in traces if k == 0] == list(range(1, TRACE_BURST + 1))
-                    assert [r for k, r in traces if k == 5] == [bytes.fromhex("01 0200000000000000")]
+                    assert [r for k, r in traces if k == 5] == [bytes.fromhex("01 02000000")]
                     phase = "trace-reporting"
                     send(0)
                     call(0x10f, b"\x01", True)
                 elif data[0] == 4:
-                    assert data[5:] == bytes(41)
+                    assert data[5:] == bytes(21)
                     extension(11, b"\x01", True)
                 elif data[5:] == b"\x01":
                     phase = "trace-invalid"
@@ -1449,7 +1449,7 @@ def run(path, ram, fast=False, *, board, normal_reads=False, client_script=None,
                 extension(12, b"\0", True)
                 extension(7)
             elif method == 0x544BF007:
-                boot, inputs, presses, changes, _, _, sweep = struct.unpack("<2I2Q3I", data[5:])
+                boot, inputs, presses, changes, _, _, sweep = struct.unpack("<7I", data[5:])
                 assert (boot, inputs, presses, changes, sweep) == (
                     int(has_dip and not fast), int(has_dip), 4, int(has_dip and fast), 0
                 ), (boot, inputs, presses, changes, sweep)
@@ -1478,7 +1478,7 @@ def run(path, ram, fast=False, *, board, normal_reads=False, client_script=None,
                 assert raw_retained == raw_burst[:len(raw_retained)]
                 return
             missing = raw_burst[len(raw_retained):]
-            assert missing and service == 5 and data == bytes([5, 0x12]) + struct.pack("<Q", len(missing))
+            assert missing and service == 5 and data == bytes([5, 0x12]) + struct.pack("<I", len(missing))
             phase = "enter-base"
             extension(2, b"\x01\x00", True)
             at_line_rate()
@@ -1727,7 +1727,7 @@ def run(path, ram, fast=False, *, board, normal_reads=False, client_script=None,
                         if packet == (6, bytes.fromhex("0302f04b540101")):
                             raw_mode = decoder.literal_header = True
                     elif confirming_boot:
-                        assert packet == (6, bytes.fromhex("0401f04b54070005bffe0f"))
+                        assert packet == (6, bytes.fromhex("0401f04b54080005bffe0f"))
                         confirming_boot = False
                         incoming.extend(queued)
                     else:
@@ -1771,14 +1771,14 @@ def run(path, ram, fast=False, *, board, normal_reads=False, client_script=None,
         return
     if baud_trial:
         version = bytes.fromhex("048f0100000300")
-        caps = bytes.fromhex("0401f04b54070005bffe0f")
-        mask = bytes.fromhex("040bf04b5401") + bytes(40)
+        caps = bytes.fromhex("0401f04b54080005bffe0f")
+        mask = bytes.fromhex("040bf04b5401") + bytes(20)
         responses = [(rate, data) for rate, kind, data in baud_packets if kind == 6 and data[0] != 2]
         trace_set = bytes.fromhex("030bf04b5401")
         assert responses == [(313, version), (313, version), (313, trace_set), (16, version),
                              (16, caps), (312, trace_set), (312, mask),
                              (312, bytes.fromhex("0302f04b540101")),
-                             (16, bytes.fromhex("0401f04b54070105bffe0f"))], responses
+                             (16, bytes.fromhex("0401f04b54080105bffe0f"))], responses
         assert (16, 1, bytes.fromhex("030502")) in baud_packets
         assert [rate for rate, kind, data in baud_packets if kind == 0xd0 and data[6:-1] == BODY
                 ] == [313, 313, 16], baud_packets
@@ -1799,7 +1799,7 @@ def run(path, ram, fast=False, *, board, normal_reads=False, client_script=None,
                      line_sends, expected_rx_acks - received_rx_acks, list(wire_log))
     assert actual[:4] == [
         (6, bytes.fromhex(x))
-        for x in ("048f0100000300", "0400000000", "0401f04b54070005bffe0f")
+        for x in ("048f0100000300", "0400000000", "0401f04b54080005bffe0f")
     ] + [
         (
             6,
@@ -1820,9 +1820,9 @@ def run(path, ram, fast=False, *, board, normal_reads=False, client_script=None,
     assert phase == "enter-update" and (6, bytes.fromhex("0306f04b5405f04b5401")) in actual
     for p in range(5):
         dropped = sum(port == p for port, _ in raw_burst[len(raw_retained):])
-        assert (6, bytes.fromhex("0403f04b54") + struct.pack("<BQQ", p, dropped, 0)) in actual
+        assert (6, bytes.fromhex("0403f04b54") + struct.pack("<BII", p, dropped, 0)) in actual
     capture, = (data[5:] for kind, data in actual if kind == 6 and data[:5] == bytes.fromhex("040af04b54"))
-    assert all(struct.unpack("<2I5Q5I", capture)[2:7])
+    assert all(struct.unpack("<12I", capture)[2:7])
     assert stage_counts == [(1, 0, 1, 0)], stage_counts
     assert not reads and not read_events and actual[-1] == (6, bytes.fromhex("0305f04b54"))
     assert expected_flags == observed_flags, (clock, expected_flags - observed_flags, observed_flags - expected_flags)

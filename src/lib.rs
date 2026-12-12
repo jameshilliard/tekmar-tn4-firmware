@@ -24,6 +24,7 @@ mod panic_guard {
 }
 
 pub mod block_cache;
+mod device_pool;
 pub mod diagnostics;
 pub mod hardware;
 pub mod inventory;

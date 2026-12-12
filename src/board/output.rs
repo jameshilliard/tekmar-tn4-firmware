@@ -53,7 +53,7 @@ pub(super) struct Output {
     encoder: tpck::Encoder,
     header: tpck::Header,
     diagnostic: bool,
-    rejected: u64,
+    rejected: u32,
 }
 
 impl Output {

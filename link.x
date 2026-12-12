@@ -49,6 +49,6 @@ SECTIONS {
     __irq_stack_top = ORIGIN(RAM) + LENGTH(RAM);
     __stack_top = __irq_stack_top - 384;
     ASSERT(SIZEOF(.vectors) == 64, "bad ARM7 vector table")
-    ASSERT(__main_end + 2048 <= __stack_top, "not enough stack")
+    ASSERT(__main_end + 3072 <= __stack_top, "not enough foreground stack")
     /DISCARD/ : { *(.ARM.extab*) *(.eh_frame*) }
 }

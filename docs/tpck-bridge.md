@@ -68,17 +68,17 @@ the request body is empty. All integers are little endian.
 | --- | --- | --- |
 | 00000187 FirmwareRevision | Request, zero or two placeholder bytes | u16 numeric revision, 0 for this unnumbered custom image |
 | 0000018F ProtocolVersion | Request, zero or two placeholder bytes | u16 tHA protocol version, currently 3 |
-| 544BF001 BridgeCapabilities | Request | Three u8 values: version (7), mode (0 Normal, 1 Raw), field port count. Remaining bytes are one little-endian feature bitmap: bit 0 Raw, 1 ROM update, 2 Normal trace, 3 error reporting, 4 Normal identity read, 5 traffic counters, 7 Normal status read, 9 Normal announcements, 10 Normal bitmap block reads and guarded edits, 11 ordered Normal trace loss notices, 12 Normal subnet discovery, 13 trace-ordered native operation results, 14 link timing, 15 Normal stage commands, 16 Normal service frames, 17 Normal block cache, 18 Normal presence, 19 Normal operating status cache. Bits 6 and 8 are retired. |
+| 544BF001 BridgeCapabilities | Request | Three u8 values: version (8), mode (0 Normal, 1 Raw), field port count. Remaining bytes are one little-endian feature bitmap: bit 0 Raw, 1 ROM update, 2 Normal trace, 3 error reporting, 4 Normal identity read, 5 traffic counters, 7 Normal status read, 9 Normal announcements, 10 Normal bitmap block reads and guarded edits, 11 ordered Normal trace loss notices, 12 Normal subnet discovery, 13 trace-ordered native operation results, 14 link timing, 15 Normal stage commands, 16 Normal service frames, 17 Normal block cache, 18 Normal presence, 19 Normal operating status cache. Bits 6 and 8 are retired. |
 | 544BF002 SetBridgeMode | Update, mode u8, options u8 | Echo both bytes. `00 00`: Normal. `01 00`: 485 base Raw. `01 01`: Raw with 482 extension records. Busy while a bus operation, inventory walk or local ACK is outstanding. Every accepted selection clears the ACK mask, including reselecting extended Raw. |
-| 544BF003 PortDrops | Request, port u8 | Port u8, valid records dropped u64, invalid records dropped u64. |
+| 544BF003 PortDrops | Request, port u8 | Port u8, valid records dropped u32, invalid records dropped u32. |
 | 544BF004 FirmwareBuild | Request | The complete 52-byte [firmware identity](#firmware-identity), identical to flash. |
 | 544BF005 EnterFirmwareUpdate | Update | Empty positive reply. Finish transmitting it, drain the last UART stop bit, release peripherals and enter ROM ISP. No erase or application programming is performed by this call. |
 | 544BF006 BridgeError | Response only | Rejected method u32, reason u8: 1 busy, 2 invalid service/body, 3 unavailable in this mode |
-| 544BF007 Panel | Request | Boot and current inputs (two u32); Test presses and DIP transitions (two u64); LED mask, pin readback mask and lamp test active (three u32). |
+| 544BF007 Panel | Request | Boot and current inputs (two u32); Test presses and DIP transitions (two u32); LED mask, pin readback mask and lamp test active (three u32). |
 | 544BF008 LedTest | Update | Empty. Starts the panel lamp sweep. |
 | 544BF009 LinkAckMask | Update, mask u8 in Raw mode | Echo mask (bit N for port N). Zero disables local ACK. |
-| 544BF00A CaptureCounters | Request | Two timer readings in microseconds (u32), five edge counts (u64), five last capture ticks (u32); both port arrays in physical port order. |
-| 544BF00B NormalTrace | Request, empty; Update, port mask u8 | Normal only. Request returns the mask and five cumulative u64 trace-drop counts in port order. Update replaces the mask and echoes it; zero stops tracing. |
+| 544BF00A CaptureCounters | Request | Two timer readings in microseconds (u32), five edge counts (u32), five last capture ticks (u32); both port arrays in physical port order. |
+| 544BF00B NormalTrace | Request, empty; Update, port mask u8 | Normal only. Request returns the mask and five cumulative u32 trace-drop counts in port order. Update replaces the mask and echoes it; zero stops tracing. |
 | 544BF00C ErrorReporting | Request, Update, Report | Both modes. Read/replace the source mask, read one error counter, or receive changed counters (below). Unsolicited reports are paused in base Raw. |
 | 544BF00D NormalIdentity | Request, port/subnet/node | Queues a read of identity block 00 in Normal mode. The native reply, not the gateway acknowledgement, identifies the device. |
 | 544BF00E TrafficCounts | Request | Read gateway-owned traffic totals or enumerate native paths, in either mode. See below. |
@@ -110,10 +110,11 @@ fixed-size counter replies zero-fill unused slots and gateway errors stay at sou
 record identifies the installed image's intended hardware, not a silicon
 board identifier. A Git revision alone cannot select a target.
 
-Version 2 event counts start at zero at boot, survive mode changes and
-saturate at 2^64-1 instead of wrapping. Subtract snapshots from the same
-boot. Hardware timer readings and per-frame timestamps are still u32 and
-wrap; their width does not limit lifetime counts. The host requires the
+Wire version 8 uses saturating u32 event counts. A reading of 4,294,967,295
+is a lower bound; subsequent events cannot increase it. Compare totals
+within the same boot and, for physical routes, the same residency. Uptime,
+hardware timer readings and directory generations wrap modulo 2^32.
+The host requires the
 current custom wire version and does not decode previous diagnostic
 layouts. This check does not apply to commands supported by stock firmware.
 
@@ -370,23 +371,23 @@ body is `port end tx`: end 1 complete, 2 deadline (retain partial data), 3
 control FIFO full (result is unreliable), 4 transmit fault. TX is 00 link ACK,
 01 no ACK, 03 echo mismatch, 04 bad end, 05 missed timing, FE no TX pin or FF
 no completed attempt. A link ACK alone never completes a query. On FIFO loss
-the gateway increments the port's 64-bit native-read-drop counter and reserves
+the gateway increments the port's 32-bit native-read-drop counter and reserves
 the terminal until the FIFO can accept it; it never silently declares success.
 
 ## Traffic counters
 
-Counters run from boot without a host, a subscription, or a trace mask. They
+Port counters run from boot without a host, a subscription, or a trace mask. They
 survive reconnects and mode switches, but not a reset. All counts are
-saturating little-endian u64. `counts` below is four such values in order:
+saturating little-endian u32. `counts` below is four such values in order:
 valid peer RX, gateway TX with link ACK, gateway TX completed without ACK,
 and other failed TX attempts. An arbitration retry counts as another attempt.
 TX ACK does not mean the device applied a command.
 
 | Request body | Response body (little endian) |
 | --- | --- |
-| Empty | Directory capacity and used entries (two u16). |
-| Port (u8) | Same port, counts, invalid peer RX, valid RX without a directory slot, TX without an attributed slot (three more u64). |
-| Index (u16) | Same index, path (port/subnet/node, three u8), counts. Indices are stable from zero up to but not including used. |
+| Empty | Maximum route count and used entries (two u16), membership generation (u32). |
+| Port (u8) | Same port, counts, invalid peer RX, valid RX without a directory slot, TX without an attributed slot (three more u32). |
+| Index (u16) | Same index, path (port/subnet/node, three u8), counts. Echo only if absent. Indices can move on removal. |
 | Path (three u8) | Same path, present (u8, 0 or 1), counts. An unknown path returns zeros without creating an entry. |
 
 An RX path is the valid native header's source with the low five node bits.
@@ -396,9 +397,17 @@ sole selected node in a block request, stage heat demand request, purge or
 stage override. The stage operations use a 24-node mask, block requests a
 31-node mask with one padding bit. Broadcasts, multi-target requests and
 messages without a verified native node destination remain in the port totals.
-Unsent requests do not count. Up to 256 distinct paths are retained without
-eviction; if the directory fills, bus totals and previously registered paths
-continue counting.
+Unsent requests do not count. Walk indices from zero through used minus one;
+check membership generation again afterward and restart on a change. Updates
+to existing totals do not change generation. A walk is not an atomic sample
+of all counters.
+
+Each physical route costs 20 bytes in the [shared pool](block-cache.md).
+Maximum count assumes no cached payloads. Confirmed aliases keep independent
+counts. Retiring a [Normal device](presence.md) removes all of its routes.
+Raw, TX-only and other unowned rows may be reclaimed for a peer or payload;
+a mode change releases Normal ownership without clearing port totals.
+If no space is available, bus totals and existing routes keep counting.
 
 ## Link timing
 
@@ -469,7 +478,7 @@ These additional records are gateway-to-host only:
 | 02 | TxResult | Status 0: sent and link-acknowledged, no extra byte. Status 1: rejected before send, one reason byte (1 invalid body or nonzero timestamp, 2 pin unavailable, 4 local ACK active). Status 2: attempted, one reason byte (1 no ACK, 2 arbitration lost, 3 echo mismatch, 4 bad end, 5 missed timing). |
 | 03 | PortError | Reason u8: 1 send in progress on this port, 2 invalid port. This is not the terminal result of an outstanding send. |
 | 04 | RxInvalid | Gateway uptime in ms u32, reason u8 (1 stuffing, 2 CRC, 3 CRC delimiter, 4 bad end), bit count u16, captured destuffed bits starting with SOF, MSB first, zero pad in last byte. Not a device update. |
-| 05 Gap | Affected port mask u8 and total dropped records u64 little endian, as in Normal trace. Emitted only with extensions. |
+| 05 Gap | Affected port mask u8 and total dropped records u32 little endian, as in Normal trace. Emitted only with extensions. |
 
 Raw loss notices follow retained captures and precede later captures, transmit results and the mode-exit acknowledgement. A full UART queue drops incoming observations, never an older retained frame. The port counters distinguish valid from invalid drops. An early-start frame is useful diagnostic evidence, not a device-state or readback confirmation.
 
@@ -507,7 +516,7 @@ Event 05 has no timestamp.
 | 00 Rx | Complete native body, flags u8 | Peer frame; bit 0 means link ACK observed, bit 1 early start (not passed to the Normal inventory). Gateway TX echo is excluded. |
 | 01 Tx | Intended native body, origin u8, outcome u8 | One gateway attempt at completion, including an arbitration loss before a retry. Origins: 0 setting transaction, 1 broadcast, 2 line discovery, 3 explicit read or block acquisition/repair, 4 explicit stage command, 5 explicit service frame, 6 stock 485 host, 7 autonomous status/block verification sweep, 255 origin unavailable. Outcome 0 link ACK, 1 no ACK, 2 arbitration lost, 3 echo mismatch, 4 bad end, 5 missed timing. A failed attempt need not have put the complete body on the bus. |
 | 04 RxInvalid | reason u8, bit count u16, captured bits | Same reason and bit packing as Raw RxInvalid. Not a valid peer update. |
-| 05 Gap | affected port mask u8, dropped record count u64 little endian | One or more earlier trace records were dropped. The count is a total across the indicated ports; directions and individual counts are unknown. |
+| 05 Gap | affected port mask u8, dropped record count u32 little endian | One or more earlier trace records were dropped. The count is a total across the indicated ports; directions and individual counts are unknown. |
 
 Trace records preserve observation order with respect to each other.
 Host replies and reports may overtake unstarted trace records; use the
@@ -548,7 +557,7 @@ selection; a subsequent host can read or replace it without switching modes.
   when disabled. An invalid source/reason combination is rejected.
 - Response to a counter read and unsolicited Report (service 02) use
   identical bodies: source u8, reason u8, last observation uptime in ms u32,
-  lifetime count u64. A zero count means never observed. The timestamp wraps.
+  lifetime count u32. A zero count means never observed. The timestamp wraps.
 
 | Source | Reason codes (hex) |
 | --- | --- |

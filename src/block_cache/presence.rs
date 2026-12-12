@@ -1,5 +1,5 @@
 //! Normal-mode directory of actual peer RX, separate from block values and TX counters.
-use super::{Cache, Endpoint, Key, Routes, SLOTS, TOMBSTONE};
+use super::{Cache, Endpoint, Routes, SLOTS};
 use crate::tn4::{NODE_MASK, PORT_COUNT};
 use crate::trpc::{BridgeError, Call, Reply, method, service};
 
@@ -9,10 +9,23 @@ const _: () = assert!(CAPACITY < u8::MAX as usize);
 const RETURN_SECONDS: u32 = crate::inventory::DEVICE_TTL_SECONDS;
 pub(super) const RETENTION_SECONDS: u32 = 24 * 60 * 60;
 const NEEDS_ID: u8 = 1;
-const HAS_ROWS: u8 = 2;
-const HAS_BYTES: u8 = 4;
-const REWARM: u8 = 8;
-const RETRY_ID: u8 = 16;
+const RETRY_ID: u8 = 2;
+const PROBE_WAIT_MS: u32 = crate::normal_read::WINDOW_MS;
+const RECHECK_MS: u32 = 60_000;
+
+#[derive(Clone, Copy)]
+enum Phase {
+    Queued,
+    Waiting(u32),
+    Backoff(u32),
+}
+
+#[derive(Clone, Copy)]
+struct Verification {
+    path: Endpoint,
+    phase: Phase,
+    missed: bool,
+}
 const NEW: u8 = 1;
 const RETURNED: u8 = 2;
 const RESYNC: u8 = 3;
@@ -24,6 +37,14 @@ enum Notice {
     Resync,
 }
 
+// An empty probe must have an all-zero representation in the reset BSS.
+#[derive(Clone, Copy)]
+#[repr(u8)]
+enum Probe {
+    Idle,
+    Active(Verification),
+}
+
 pub(super) struct Directory {
     paths: [Endpoint; CAPACITY],
     last: [u32; CAPACITY],
@@ -32,11 +53,13 @@ pub(super) struct Directory {
     probes: u8,
     subscribed: bool,
     notice: Notice,
-    generation: u64,
-    untracked: u64,
-    evictions: u64,
-    evicted_rows: u64,
+    generation: u32,
+    untracked: u32,
+    evictions: u32,
+    evicted_rows: u32,
     now: u32,
+    verify: [Probe; PORT_COUNT],
+    pressure: bool,
 }
 
 impl Directory {
@@ -65,6 +88,8 @@ impl Directory {
         evictions: 0,
         evicted_rows: 0,
         now: 0,
+        verify: [Probe::Idle; PORT_COUNT],
+        pressure: false,
     };
 
     fn index(&self, path: Endpoint) -> Option<usize> {
@@ -74,7 +99,7 @@ impl Directory {
             .position(|&p| p == path)
     }
     fn changed(&mut self, notice: Notice) {
-        self.generation = self.generation.saturating_add(1);
+        self.generation = self.generation.wrapping_add(1);
         if self.subscribed {
             self.notice = if matches!(self.notice, Notice::None) {
                 notice
@@ -91,6 +116,7 @@ impl Directory {
         if i > j || j >= CAPACITY {
             return;
         }
+        self.cancel(self.paths[i]);
         self.paths[i] = self.paths[j];
         self.flags[i] = self.flags[j];
         self.last[i] = self.last[j];
@@ -108,6 +134,8 @@ impl Directory {
         }
     }
     pub(super) fn merge(&mut self, home: Endpoint, via: Endpoint) {
+        self.cancel(home);
+        self.cancel(via);
         if let Some(j) = self.index(via) {
             if j >= CAPACITY {
                 return;
@@ -116,7 +144,6 @@ impl Directory {
                 if self.now.wrapping_sub(self.last[j]) < self.now.wrapping_sub(self.last[i]) {
                     self.last[i] = self.last[j];
                 }
-                self.flags[i] |= self.flags[j] & (HAS_ROWS | HAS_BYTES | REWARM);
                 self.remove(j);
             } else {
                 self.paths[j] = home;
@@ -125,28 +152,110 @@ impl Directory {
         self.changed(Notice::Resync);
     }
     pub(super) fn reset(&mut self) {
+        self.verify.fill(Probe::Idle);
+        self.pressure = false;
         self.used = 0;
         self.probes = 0;
         self.subscribed = false;
         self.notice = Notice::None;
         self.changed(Notice::Resync);
     }
-    fn oldest(&self, except: Endpoint, required: u8) -> Option<usize> {
-        (0..usize::from(self.used))
-            .filter_map(|i| {
-                let age = self.now.wrapping_sub(*self.last.get(i)?);
-                (age >= RETENTION_SECONDS
-                    && *self.paths.get(i)? != except
-                    && self.flags.get(i)? & required == required)
-                    .then_some((age, i))
+    fn cancel(&mut self, path: Endpoint) {
+        if let Some(probe) = self.verify.get_mut(usize::from(path.port()))
+            && matches!(probe, Probe::Active(v) if v.path == path)
+        {
+            *probe = Probe::Idle;
+        }
+    }
+    pub(super) fn need_space(&mut self) {
+        self.pressure = true;
+    }
+    pub(super) fn gap(&mut self, routes: &Routes, port: usize, ms: u32) {
+        for probe in &mut self.verify {
+            if let Probe::Active(v) = probe
+                && routes.includes_port(v.path, port as u8)
+            {
+                v.phase = Phase::Backoff(ms);
+                v.missed = false;
+            }
+        }
+    }
+
+    // A busy line must not block verification on other ports. Limit the
+    // cost of compaction to one whole-device retirement per tick.
+    fn tick(&mut self, ms: u32) -> Option<Endpoint> {
+        for probe in &mut self.verify {
+            let Probe::Active(v) = probe else { continue };
+            match v.phase {
+                Phase::Waiting(at) if ms.wrapping_sub(at) >= PROBE_WAIT_MS => {
+                    if v.missed {
+                        let path = v.path;
+                        *probe = Probe::Idle;
+                        return Some(path);
+                    }
+                    v.missed = true;
+                    v.phase = Phase::Backoff(ms);
+                }
+                Phase::Backoff(at) if ms.wrapping_sub(at) >= RECHECK_MS => {
+                    v.phase = Phase::Queued;
+                }
+                _ => {}
+            }
+        }
+        let min_age = if core::mem::take(&mut self.pressure) {
+            RETURN_SECONDS + 1
+        } else {
+            RETENTION_SECONDS
+        };
+        if let Some((_, &path)) = self
+            .last
+            .iter()
+            .zip(&self.paths)
+            .take(usize::from(self.used))
+            .map(|(at, p)| (self.now.wrapping_sub(*at), p))
+            .filter(|(age, p)| {
+                *age >= min_age
+                    && matches!(self.verify.get(usize::from(p.port())), Some(Probe::Idle))
             })
-            .max()
-            .map(|(_, i)| i)
+            .max_by_key(|(age, _)| *age)
+            && let Some(slot) = self.verify.get_mut(usize::from(path.port()))
+        {
+            *slot = Probe::Active(Verification {
+                path,
+                phase: Phase::Queued,
+                missed: false,
+            });
+        }
+        None
+    }
+    fn queued(&self, port: usize) -> Option<Endpoint> {
+        match self.verify.get(port)? {
+            Probe::Active(v) if matches!(v.phase, Phase::Queued) => Some(v.path),
+            _ => None,
+        }
+    }
+
+    pub(super) fn completed(&mut self, path: Endpoint, ms: u32, sent: bool) -> bool {
+        if let Some(Probe::Active(v)) = self.verify.get_mut(usize::from(path.port()))
+            && v.path == path
+            && matches!(v.phase, Phase::Queued)
+        {
+            v.phase = if sent {
+                Phase::Waiting(ms)
+            } else {
+                Phase::Backoff(ms)
+            };
+            return true;
+        }
+        false
     }
     pub(super) fn probe_due(&self, port: usize) -> bool {
-        port < PORT_COUNT && self.probes & (1 << port) != 0
+        port < PORT_COUNT && (self.probes & (1 << port) != 0 || self.queued(port).is_some())
     }
     pub(super) fn next_probe(&mut self, port: u8) -> Option<Endpoint> {
+        if let Some(target) = self.queued(usize::from(port)) {
+            return Some(target);
+        }
         if !self.probe_due(usize::from(port)) {
             return None;
         }
@@ -189,29 +298,29 @@ impl Cache<'_> {
         self.state.presence.now = seconds;
     }
 
-    pub(super) fn heard(&mut self, path: Endpoint, identity: bool) {
+    pub(super) fn heard(&mut self, path: Endpoint, identity: bool) -> bool {
         if path.node() == 0 {
-            return;
+            return true;
         }
         let ep = self.routes.resolve(path);
-        let index = self.state.presence.index(ep);
-        if index.is_none() && usize::from(self.state.presence.used) == CAPACITY {
-            if let Some(i) = self.state.presence.oldest(ep, 0)
-                && let Some(&old) = self.state.presence.paths.get(i)
-            {
-                let before = self.state.used;
-                self.forget(old.port(), Some((old.subnet, old.node())));
-                self.count_eviction(before - self.state.used);
-            } else {
-                let p = &mut self.state.presence;
-                p.untracked = p.untracked.saturating_add(1);
-                return;
-            }
-        }
         let p = &mut self.state.presence;
+        p.cancel(ep);
+        let index = p.index(ep);
+        if index.is_none() && usize::from(p.used) == CAPACITY {
+            p.untracked = p.untracked.saturating_add(1);
+            p.need_space();
+            return false;
+        }
+        if !self
+            .store
+            .traffic
+            .claim([path.port(), path.subnet, path.node()])
+        {
+            p.need_space();
+        }
         let i = index.unwrap_or(usize::from(p.used));
         let Some(last) = p.last.get_mut(i) else {
-            return;
+            return false;
         };
         let kind = if index.is_none() {
             p.paths[i] = ep;
@@ -242,73 +351,20 @@ impl Cache<'_> {
                 }
             }
         }
+        true
     }
-    pub(super) fn has_value(&mut self, key: Key, bytes: bool) {
-        if key != Key::identity(key.endpoint())
-            && let Some(i) = self.state.presence.index(key.endpoint())
-            && let Some(f) = self.state.presence.flags.get_mut(i)
-        {
-            *f |= HAS_ROWS | if bytes { HAS_BYTES } else { 0 };
-        }
-    }
-    pub(super) fn rewarm_slot(&mut self, key: Key) -> Option<usize> {
-        let p = &mut self.state.presence;
-        let i = p.index(key.endpoint())?;
-        let f = p.flags.get_mut(i)?;
-        if *f & REWARM == 0 {
-            return None;
-        }
-        *f &= !REWARM;
-        self.entry(key)
-    }
-    fn count_eviction(&mut self, n: u16) {
-        if n != 0 {
+    pub(super) fn check_presence(&mut self, ms: u32) {
+        if let Some(old) = self.state.presence.tick(ms) {
+            let before = self.state.used;
+            self.forget(old.port(), Some((old.subnet, old.node())));
             let p = &mut self.state.presence;
             p.evictions = p.evictions.saturating_add(1);
-            p.evicted_rows = p.evicted_rows.saturating_add(u64::from(n));
+            p.evicted_rows = p
+                .evicted_rows
+                .saturating_add(u32::from(before - self.state.used));
         }
     }
-    pub(super) fn reclaim_quiet(&mut self, except: Endpoint, bytes: bool) -> bool {
-        while let Some(i) = self
-            .state
-            .presence
-            .oldest(except, if bytes { HAS_BYTES } else { HAS_ROWS })
-        {
-            let p = &mut self.state.presence;
-            let Some(&victim) = p.paths.get(i) else {
-                return false;
-            };
-            let identity = Key::identity(victim);
-            if bytes
-                && !self.store.keys.iter().enumerate().any(|(slot, k)| {
-                    k.endpoint() == victim && *k != identity && self.store.has_payload(slot)
-                })
-            {
-                // Its formerly nonempty values may all have shrunk. Reclaiming
-                // empty rows cannot make room in the payload pool.
-                p.flags[i] &= !HAS_BYTES;
-                continue;
-            }
-            p.flags[i] &= !(HAS_ROWS | HAS_BYTES);
-            p.flags[i] |= REWARM;
-            let mut n = 0;
-            for k in self.store.keys.iter_mut() {
-                if k.endpoint() == victim && *k != identity {
-                    k.route = TOMBSTONE;
-                    n += 1;
-                }
-            }
-            if n != 0 {
-                if let Some(slot) = self.entry(identity) {
-                    self.store.walk_flag(slot, false);
-                }
-                self.retired(n);
-                self.count_eviction(n);
-                return true;
-            }
-        }
-        false
-    }
+
     pub fn presence_report(&mut self) -> Option<Reply> {
         let p = &mut self.state.presence;
         let notice = core::mem::replace(&mut p.notice, Notice::None);

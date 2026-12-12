@@ -134,10 +134,10 @@ pub struct StatusCache {
     bytes: [u8; POOL],
     end: u16,
     used: u8,
-    generation: u64,
-    missed: u64,
-    probes: u64,
-    evictions: u64,
+    generation: u32,
+    missed: u32,
+    probes: u32,
+    evictions: u32,
     subscribed: bool,
     resync: bool,
     pending: heapless::Deque<u8, 24>,
@@ -176,7 +176,7 @@ impl StatusCache {
         self.pending.clear();
     }
     fn changed(&mut self, slot: usize) {
-        self.generation = self.generation.saturating_add(1);
+        self.generation = self.generation.wrapping_add(1);
         let slot = slot as u8;
         if self.subscribed
             && !self.resync
@@ -186,7 +186,7 @@ impl StatusCache {
         }
     }
     fn invalidated(&mut self) {
-        self.generation = self.generation.saturating_add(1);
+        self.generation = self.generation.wrapping_add(1);
         self.lost();
     }
     pub(super) fn clear(&mut self) {
@@ -528,7 +528,7 @@ impl StatusCache {
             self.record(path, id, data, now);
         }
     }
-    fn row(&self, reply: &mut Reply, slot: usize, generation: u64) {
+    fn row(&self, reply: &mut Reply, slot: usize, generation: u32) {
         let Some(&s) = self.slots.get(slot).filter(|s| s.tag != 0) else {
             return;
         };
@@ -566,7 +566,7 @@ impl StatusCache {
         self.row(
             &mut r,
             usize::from(i),
-            self.generation.saturating_sub(self.pending.len() as u64),
+            self.generation.wrapping_sub(self.pending.len() as u32),
         );
         Some(r)
     }

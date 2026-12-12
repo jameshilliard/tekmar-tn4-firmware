@@ -202,7 +202,6 @@ pub(crate) struct BootResources {
     inventory: &'static mut Inventory,
     moves: &'static mut heapless::Deque<AddressMove, MOVE_QUEUE_CAPACITY>,
     errors: &'static mut ErrorBook,
-    traffic: &'static mut diagnostics::traffic::Traffic,
     reads: &'static mut [NormalOperation; PORT_COUNT],
     received: &'static mut [CapturedFrame; PORT_COUNT],
     out: &'static mut Output,
@@ -218,11 +217,9 @@ impl BootResources {
         #[unsafe(link_section = ".low_bss")]
         static mut BLOCKS: [Key; SLOTS] = [Key::EMPTY; SLOTS];
         static mut VALUES: Values = Values::EMPTY;
-        #[unsafe(link_section = ".bss.cache_state")]
         static mut ROUTES: Routes = Routes::EMPTY;
-        #[unsafe(link_section = ".bss.cache_state")]
         static mut STATUS: StatusCache = StatusCache::new();
-        #[unsafe(link_section = ".bss.cache_state")]
+        #[cfg_attr(not(feature = "485"), unsafe(link_section = ".bss.cache_state"))]
         static mut LAYOUT: Layout = Layout::EMPTY;
         #[unsafe(link_section = ".bss.cache_state")]
         static mut CACHE_STATE: State = State::EMPTY;
@@ -254,6 +251,7 @@ impl BootResources {
                         keys: reset_resource(&raw mut BLOCKS),
                         values: reset_resource(&raw mut VALUES),
                         layout: reset_resource(&raw mut LAYOUT),
+                        traffic: reset_resource(&raw mut TRAFFIC),
                     },
                     routes: reset_resource(&raw mut ROUTES),
                     state: reset_resource(&raw mut CACHE_STATE),
@@ -262,7 +260,6 @@ impl BootResources {
                 inventory: reset_resource(&raw mut INVENTORY),
                 moves: reset_resource(&raw mut MOVES),
                 errors: reset_resource(&raw mut ERRORS),
-                traffic: reset_resource(&raw mut TRAFFIC),
                 reads: reset_resource(&raw mut READS),
                 received: reset_resource(&raw mut RECEIVED),
                 out: reset_resource(&raw mut OUTPUT),
@@ -284,7 +281,6 @@ pub(crate) async fn run(resources: BootResources) -> ! {
         inventory,
         moves,
         errors,
-        traffic,
         reads,
         received,
         out,
@@ -327,9 +323,9 @@ pub(crate) async fn run(resources: BootResources) -> ! {
             }
         });
         poll_started(sending, &response, time.millis, &mut timing);
-        if !raw && !reboot && last_service != Some(seconds) {
+        let maintenance = !raw && !reboot && last_service != Some(seconds);
+        if maintenance {
             last_service = Some(seconds);
-            cache.expire(time.millis);
             inventory.tick(seconds);
         }
         if read_mask != 0 {
@@ -356,7 +352,7 @@ pub(crate) async fn run(resources: BootResources) -> ! {
                 continue;
             }
             let Some(body) = frame.bytes.get(..len) else {
-                traffic.invalid(p);
+                cache.store.traffic.invalid(p);
                 receive_gap(&mut cache, inventory.line(p), p, time);
                 errors.line(p, LineError::BadEnd, time.millis);
                 continue;
@@ -364,9 +360,6 @@ pub(crate) async fn run(resources: BootResources) -> ! {
             let local_echo = sending[p]
                 .as_ref()
                 .is_some_and(Attempt::owns_received_frame);
-            if !local_echo {
-                traffic.received(p, body);
-            }
             if frame.flags & capture::ACK == 0 {
                 errors.line(p, LineError::RxNoAck, time.millis);
             }
@@ -426,6 +419,10 @@ pub(crate) async fn run(resources: BootResources) -> ! {
                     receive_gap(&mut cache, inventory.line(p), p, time);
                 }
             }
+            // Count after an address or identity change has retired the old owner.
+            if !local_echo {
+                cache.store.traffic.received(p, body);
+            }
             // Dispatch can queue a full reply or update many devices. Do not
             // accumulate that work across lines before servicing the pins.
             poll_started(sending, &response, time.millis, &mut timing);
@@ -449,7 +446,7 @@ pub(crate) async fn run(resources: BootResources) -> ! {
             }
             if let Some(fault) = bus.rx[p].take_failure() {
                 if !sending[p].as_ref().is_some_and(Attempt::started) {
-                    traffic.invalid(p);
+                    cache.store.traffic.invalid(p);
                     receive_gap(&mut cache, inventory.line(p), p, time);
                 }
                 let code = match fault.reason {
@@ -760,7 +757,7 @@ pub(crate) async fn run(resources: BootResources) -> ! {
                 {
                     out.stock_native(p, attempt.body(), time, errors);
                 }
-                traffic.transmitted(p, attempt.body(), result);
+                cache.store.traffic.transmitted(p, attempt.body(), result);
                 if let Some(code) = LineError::from_outcome(result) {
                     errors.line(p, code, time.millis);
                 }
@@ -832,6 +829,10 @@ pub(crate) async fn run(resources: BootResources) -> ! {
         }
         let after_lines = crate::board::panel::now();
         timing.end_lines(after_lines);
+        if maintenance {
+            // First consume every peer observation and line fault in this pass.
+            cache.expire(time.millis);
+        }
         panel.poll_at(after_lines);
         if !raw
             && !reboot
@@ -1021,7 +1022,7 @@ pub(crate) async fn run(resources: BootResources) -> ! {
                                 || response.iter().any(LinkResponse::busy);
                             let reply = match (call.method, call.service, call.body) {
                                 (method::TRAFFIC_COUNTS, service::REQUEST, _) => {
-                                    traffic.read(&call)
+                                    cache.store.traffic.read(&call)
                                 }
                                 (method::LINK_TIMING, service::REQUEST, []) => {
                                     call.ok(&timing.service())

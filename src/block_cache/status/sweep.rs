@@ -115,7 +115,7 @@ impl Cache<'_> {
         w.init_at = ms;
         w.initializing = path;
         // A read still queued at the arbitration boundary must requalify.
-        w.generation = (self.state.generation as u32).wrapping_sub(1);
+        w.generation = (self.state.generation).wrapping_sub(1);
     }
 
     fn supported_byte(&self, path: Endpoint, block: u8) -> Option<u8> {
@@ -340,8 +340,8 @@ impl Cache<'_> {
     }
     fn stamp_probe(&mut self, port: usize) -> Option<()> {
         let w = self.status.walks.get_mut(port)?;
-        w.generation = self.state.generation as u32;
-        w.status_generation = self.status.generation as u32;
+        w.generation = self.state.generation;
+        w.status_generation = self.status.generation;
         Some(())
     }
     pub fn next_status_probe(&mut self, port: usize, ms: u32) -> Option<Request> {
@@ -459,8 +459,7 @@ impl Cache<'_> {
     }
     pub fn status_probe_current(&self, port: usize) -> bool {
         self.status.walks.get(port).is_some_and(|w| {
-            w.generation == self.state.generation as u32
-                && w.status_generation == self.status.generation as u32
+            w.generation == self.state.generation && w.status_generation == self.status.generation
         })
     }
     pub fn status_probe_sent(&mut self, port: usize, ms: u32) {

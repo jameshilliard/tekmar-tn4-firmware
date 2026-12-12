@@ -75,9 +75,9 @@ are little-endian. None of these operations transmits on a tN4 line.
 
 | Service and body | Reply body |
 | --- | --- |
-| Request, empty | `00 capacity:u16 used:u16 generation:u64 missed_reports:u64 read_discoveries:u64 history_capacity:u8 payload_capacity:u16 payload_used:u16 alias_groups:u8 reporting:u8` |
-| Request, `01 cursor:u16` | Echo the request body, then `slot:u16 generation:u64 port:u8 subnet:u8 node:u8 block:u16 support:u8 data...`; echo only ends the walk |
-| Request, `02 age:u8` | Echo the request body, then `sequence:u64 gateway_ms:u32 port:u8 subnet:u8 node:u8 block:u16 instance:u8 changed_mask:u8 before[8] after[8]`; echo only if empty |
+| Request, empty | `00 capacity:u16 used:u16 generation:u32 missed_reports:u32 read_discoveries:u32 history_capacity:u8 payload_capacity:u16 payload_used:u16 alias_groups:u8 reporting:u8` |
+| Request, `01 cursor:u16` | Echo the request body, then `slot:u16 generation:u32 port:u8 subnet:u8 node:u8 block:u16 support:u8 data...`; echo only ends the walk |
+| Request, `02 age:u8` | Echo the request body, then `sequence:u32 gateway_ms:u32 port:u8 subnet:u8 node:u8 block:u16 instance:u8 changed_mask:u8 before[8] after[8]`; echo only if empty |
 | Update, one byte 0 or 1 | Echo the setting. Enable (1) or disable (0) shared UART change reporting, initially off. |
 | Report (unsolicited) | `01` followed by the same row starting at `slot` (no request cursor), or `03` to discard the old snapshot and enumerate again. |
 
@@ -87,18 +87,22 @@ Match the echoed cursor or age before accepting a response on a shared UART.
 On a shared connection, listen for Reports **before** enabling reporting, then
 walk the rows while retaining concurrent deltas. A row's generation is the
 whole-cache generation at serialization, not the row's age. Apply newer
-deltas in order; a generation gap, reset notice, reconnect or gateway reboot
+deltas in order modulo 2^32; a generation gap, reset notice, reconnect or gateway reboot
 requires a new walk. Check the gateway's generation during idle periods:
 a lost final report has no following delta to reveal the gap. Do not turn
 reporting off when one of several clients
 disconnects. Unchanged repeated reports produce no delta. Under UART pressure
 a resync notice replaces lost changes; the gateway never waits for a client.
 
-There are 512 entries sharing 1,856 payload bytes. Masks and keys do not
-consume payload bytes. An empty-mask report can occupy a slot with no payload.
-Long and short reports share the same space; there is no separate long-row
-limit. A full table or payload pool first reclaims non-identity rows belonging
-to the longest-quiet eligible device. See [device presence](presence.md).
+There are 512 block slots. Their packed payloads grow up from the start of
+a shared SRAM pool (11,008 bytes on the 482, 13,824 on the 485). Each
+[physical traffic row](tpck-bridge.md#traffic-counters) takes 20 bytes from
+the other end. `payload_capacity` is the current payload ceiling, not a
+fixed reservation. Masks and keys do not consume pool bytes. An empty-mask
+report can use a slot with no payload. Long and short reports share space.
+
+An allocation may reclaim counter rows without a Normal owner, then request
+[whole-device verification](presence.md#checking-a-quiet-peer) under pressure.
 When all devices are recent, no unrelated row is evicted. An unstoreable replacement is removed rather
 than served stale. Ambiguous layouts, missing selectors and capacity misses
 increment `missed_reports`. A reported address move or detected identity or

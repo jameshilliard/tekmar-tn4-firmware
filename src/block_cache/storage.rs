@@ -4,21 +4,16 @@ const LENGTH: u8 = 0x3f;
 const NEEDS_WALK: u8 = 0x40; // identity rows only
 const _: () = assert!(super::MAX_DATA <= LENGTH as usize);
 
-pub const VALUE_BYTES: usize = 1856;
 const GROUP: usize = 16;
 const GROUPS: usize = SLOTS / GROUP;
-const _: () = assert!(SLOTS.is_multiple_of(GROUP) && VALUE_BYTES < u16::MAX as usize);
+const _: () = assert!(SLOTS.is_multiple_of(GROUP));
 
 pub struct Values {
     masks: [u8; SLOTS],
-    bytes: [u8; VALUE_BYTES],
 }
 
 impl Values {
-    pub const EMPTY: Self = Self {
-        masks: [0; SLOTS],
-        bytes: [0; VALUE_BYTES],
-    };
+    pub const EMPTY: Self = Self { masks: [0; SLOTS] };
 }
 
 pub struct Layout {
@@ -55,14 +50,12 @@ pub struct Store<'a> {
     pub keys: &'a mut [Key; SLOTS],
     pub values: &'a mut Values,
     pub layout: &'a mut Layout,
+    pub traffic: &'a mut crate::diagnostics::traffic::Traffic,
 }
 
 impl Store<'_> {
     pub(super) fn payload_used(&self) -> u16 {
         self.layout.ends[GROUPS - 1]
-    }
-    pub(super) fn has_payload(&self, i: usize) -> bool {
-        self.layout.flags.get(i).is_some_and(|f| f & LENGTH != 0)
     }
     pub(super) fn locate(&self, key: Key) -> Option<usize> {
         let mut at = key.hash();
@@ -88,8 +81,9 @@ impl Store<'_> {
         let start = self.layout.offset(i)?;
         Some((
             *self.values.masks.get(i)?,
-            self.values
-                .bytes
+            self.traffic
+                .pool
+                .payload()
                 .get(start..)?
                 .get(..usize::from(flags & LENGTH))?,
             flags & TRUSTED != 0,
@@ -120,14 +114,15 @@ impl Store<'_> {
 
     // Validate both ends before memmove; source and destination may overlap.
     fn slide(&mut self, from: usize, to: usize, count: usize) {
+        let bytes = self.traffic.pool.payload_mut();
         if from != to
             && count != 0
-            && from <= VALUE_BYTES
-            && to <= VALUE_BYTES
-            && count <= VALUE_BYTES - from
-            && count <= VALUE_BYTES - to
+            && from <= bytes.len()
+            && to <= bytes.len()
+            && count <= bytes.len() - from
+            && count <= bytes.len() - to
         {
-            let base = self.values.bytes.as_mut_ptr();
+            let base = bytes.as_mut_ptr();
             // SAFETY: both count-byte ranges were checked against this one array.
             // ptr::copy, unlike copy_nonoverlapping, permits shifting within it.
             unsafe { core::ptr::copy(base.add(from), base.add(to), count) };
@@ -140,7 +135,7 @@ impl Store<'_> {
         let start = self.layout.offset(i)?;
         let used = usize::from(*self.layout.ends.last()?);
         let end = start + old;
-        if used - old + data.len() > VALUE_BYTES {
+        if used - old + data.len() > self.traffic.pool.capacity() {
             return None;
         }
         if data.len() != old {
@@ -149,12 +144,14 @@ impl Store<'_> {
                 *n = *n - old as u16 + data.len() as u16;
             }
         }
-        self.values
-            .bytes
+        self.traffic
+            .pool
+            .payload_mut()
             .get_mut(start..)?
             .get_mut(..data.len())?
             .copy_from_slice(data);
         *self.keys.get_mut(i)? = key;
+        self.traffic.pool.used = self.payload_used();
         *self.values.masks.get_mut(i)? = mask;
         *self.layout.flags.get_mut(i)? = data.len() as u8 | TRUSTED | (flags & NEEDS_WALK);
         Some(())
@@ -182,11 +179,13 @@ impl Store<'_> {
                 self.layout.ends[i / GROUP] = dst as u16;
             }
         }
+        self.traffic.pool.used = self.payload_used();
     }
 
     pub(super) fn clear(&mut self) {
         self.keys.fill(Key::EMPTY);
         self.layout.flags.fill(0);
         self.layout.ends.fill(0);
+        self.traffic.pool.used = 0;
     }
 }

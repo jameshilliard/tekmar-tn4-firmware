@@ -31,7 +31,7 @@ fn observe(c: &mut Cache, port: usize, id: u32, body: &[u8], t: u32) {
     c.observe(port, &frame(id, 2, body), t * 1000, false);
 }
 
-fn directory(c: &mut Cache) -> [u8; 51] {
+fn directory(c: &mut Cache) -> [u8; 35] {
     let r = c.status.handle(
         &Call {
             method: method::NORMAL_STATUS_CACHE,
@@ -52,7 +52,7 @@ fn optional_scan_keys_yield_to_operating_state_even_when_recently_seen() {
         observe(c, 0, 0x17e, &[9, 1, 2, 1, 0xff], 10);
         let d = directory(c);
         assert_eq!(&d[..3], &[0, 100, 100]);
-        assert_eq!(&d[32..36], &[0x6c, 2, 0, 0]);
+        assert_eq!(&d[20..24], &[0x6c, 2, 0, 0]);
         c.status.handle(
             &Call {
                 method: method::NORMAL_STATUS_CACHE,
@@ -65,10 +65,10 @@ fn optional_scan_keys_yield_to_operating_state_even_when_recently_seen() {
         assert_eq!(&c.status.report().unwrap().payload()[5..], &[3]);
         observe(c, 0, 0x17e, &[9, 1, 2, 1, 0xff], 12);
         let d = directory(c);
-        assert_eq!(&d[15..23], &1u64.to_le_bytes());
-        assert_eq!(&d[34..36], &5u16.to_le_bytes());
-        assert_eq!(&d[36..44], &1u64.to_le_bytes());
-        assert_eq!(&d[44..], &[99, 0, 0, 1, 0, 0, 0]);
+        assert_eq!(&d[11..15], &1u32.to_le_bytes());
+        assert_eq!(&d[22..24], &5u16.to_le_bytes());
+        assert_eq!(&d[24..28], &1u32.to_le_bytes());
+        assert_eq!(&d[28..], &[99, 0, 0, 1, 0, 0, 0]);
         let all = rows(c);
         assert!(!all.iter().any(|r| r.ends_with(&[9, 1, 2, 1, 0xff])));
         assert!(all.iter().any(|r| r.ends_with(&[9, 1, 1, 0, 0xff])));
@@ -82,14 +82,14 @@ fn additional_snow_groups_fall_back_to_the_pool_and_free_on_readdress() {
         for n in 1..=9 {
             observe(c, 0, 0x17e, &[8 * n + 1, 1, 0x22, n, 0x80], 1);
         }
-        assert_eq!(&directory(c)[34..36], &[7, 0]);
+        assert_eq!(&directory(c)[22..24], &[7, 0]);
         observe(c, 0, 0x17e, &[73, 1, 0x22, 9, 0xff], 2);
-        assert_eq!(&rows(c)[8][18..], &[73, 1, 0x22, 9, 0xff]);
+        assert_eq!(&rows(c)[8][14..], &[73, 1, 0x22, 9, 0xff]);
         c.status.readdress_snowmelt(Endpoint::at(0, 1, 2));
         observe(c, 0, 0x17e, &[73, 1, 0x22, 9, 0], 3);
         let d = directory(c);
         assert_eq!(d[2], 1);
-        assert_eq!(&d[34..36], &[0, 0]);
+        assert_eq!(&d[22..24], &[0, 0]);
     });
 }
 
@@ -107,14 +107,14 @@ fn pool_pressure_does_not_evict_unrelated_rows_for_an_impossible_admission() {
         c.status.observe(path, 0x24f, &report, 2);
         let d = directory(c);
         assert_eq!(d[2], 10);
-        assert_eq!(&d[15..23], &1u64.to_le_bytes());
-        assert_eq!(&d[34..36], &600u16.to_le_bytes());
-        assert_eq!(&d[36..44], &0u64.to_le_bytes());
+        assert_eq!(&d[11..15], &1u32.to_le_bytes());
+        assert_eq!(&d[22..24], &600u16.to_le_bytes());
+        assert_eq!(&d[24..28], &0u32.to_le_bytes());
         c.status.observe(path, 0x24f, &report[..20], 3);
         let d = directory(c);
-        assert_eq!(&d[34..36], &607u16.to_le_bytes());
-        assert_eq!(&d[36..44], &1u64.to_le_bytes());
-        assert_eq!(&d[44..], &[0, 0, 0, 0, 10, 0, 0]);
+        assert_eq!(&d[22..24], &607u16.to_le_bytes());
+        assert_eq!(&d[24..28], &1u32.to_le_bytes());
+        assert_eq!(&d[28..], &[0, 0, 0, 0, 10, 0, 0]);
     });
 }
 
@@ -127,22 +127,22 @@ fn io_channel_merges_metadata_without_fabricating_a_wire_report() {
             observe(c, 0, id, &[1, 2, 4, 1, 1, 0, 0xaa], t);
             let r = rows(c);
             assert_eq!(r.len(), 1);
-            assert_eq!(r[0][12], 2);
-            assert_eq!(&r[0][16..25], &[id as u8, 1, 1, 2, 4, 1, 1, 0, 0xaa]);
-            assert_eq!(&r[0][25..], &discovery[3..10]);
+            assert_eq!(r[0][8], 2);
+            assert_eq!(&r[0][12..21], &[id as u8, 1, 1, 2, 4, 1, 1, 0, 0xaa]);
+            assert_eq!(&r[0][21..], &discovery[3..10]);
         }
         observe(c, 0, 0x1f3, &[1, 2, 4, 5, 7, 8], 4);
-        assert_eq!(rows(c)[0][12], 0);
+        assert_eq!(rows(c)[0][8], 0);
         observe(c, 0, 0x1f5, &discovery, 5);
         c.gap(0, 6000);
         observe(c, 0, 0x1f2, &[1, 2, 4, 1, 1, 0], 7);
-        assert_eq!(&rows(c)[0][12..], &[0, 0, 1, 2, 0xf2, 1, 1, 2, 4, 1, 1, 0]);
+        assert_eq!(&rows(c)[0][8..], &[0, 0, 1, 2, 0xf2, 1, 1, 2, 4, 1, 1, 0]);
         observe(c, 0, 0x1f5, &discovery, 8);
         let mut extended = [0xaa; 63];
         extended[..4].copy_from_slice(&[1, 2, 4, 1]);
         observe(c, 0, 0x1f3, &extended, 9);
-        assert_eq!(&rows(c)[0][18..], &extended);
-        assert_eq!(rows(c)[0][12], 0);
+        assert_eq!(&rows(c)[0][14..], &extended);
+        assert_eq!(rows(c)[0][8], 0);
     });
 }
 
@@ -160,7 +160,7 @@ fn snow_keys_merge_by_peer_role_and_number_without_trusting_commands() {
         let find = |addr, key| {
             samples
                 .iter()
-                .find(|r| r[18..21] == [addr, 1, key])
+                .find(|r| r[14..17] == [addr, 1, key])
                 .unwrap()
         };
         for (a, k, seen, word) in [
@@ -169,15 +169,15 @@ fn snow_keys_merge_by_peer_role_and_number_without_trusting_commands() {
             (10, 0x22, 6, [2, 5]),
         ] {
             let r = find(a, k);
-            assert_eq!(&r[8..12], &u32::to_le_bytes(seen));
-            assert_eq!(&r[12..18], &[0, 0, 1, 2, 0x7e, 1]);
-            assert_eq!(&r[21..], &word);
-            assert_eq!(&r[..8], &4u64.to_le_bytes());
+            assert_eq!(&r[4..8], &u32::to_le_bytes(seen));
+            assert_eq!(&r[8..14], &[0, 0, 1, 2, 0x7e, 1]);
+            assert_eq!(&r[17..], &word);
+            assert_eq!(&r[..4], &4u32.to_le_bytes());
         }
         c.gap(0, 10000);
-        assert!(rows(c).iter().all(|r| r[12] == 1));
+        assert!(rows(c).iter().all(|r| r[8] == 1));
         observe(c, 0, 0x17e, &[9, 1, 0x19, 3, 0], 12);
-        assert_eq!(rows(c).iter().filter(|r| r[12] == 0).count(), 1);
+        assert_eq!(rows(c).iter().filter(|r| r[8] == 0).count(), 1);
         c.observe(0, &frame(message::TAKING_ADDRESS, 3, &[1, 2]), 13000, false);
         assert!(rows(c).is_empty());
     });
@@ -198,13 +198,13 @@ fn faults_and_loops_stay_separate_and_an_io_reply_updates_its_channel() {
         assert_eq!(list.len(), 6);
         assert!(
             list.iter()
-                .any(|r| r[13] == 0 && r[16..] == [0xd7, 3, 0, 0x80])
+                .any(|r| r[9] == 0 && r[12..] == [0xd7, 3, 0, 0x80])
         );
         assert!(
             list.iter()
-                .any(|r| r[13] == 1 && r[16..] == [0xd7, 3, 88, 5])
+                .any(|r| r[9] == 1 && r[12..] == [0xd7, 3, 88, 5])
         );
-        assert!(list.iter().any(|r| r[16..] == [0xf3, 1, 1, 2, 3, 1, 1, 0]));
+        assert!(list.iter().any(|r| r[12..] == [0xf3, 1, 1, 2, 3, 1, 1, 0]));
         observe(c, 0, message::BLOCK_REPORT, &[0xc0, 0, 1, 1], 6);
         observe(c, 0, 0x17e, &[9, 1, 0x19, 2, 0], 7);
         observe(c, 0, message::BLOCK_REPORT, &[0xc0, 0, 1, 2], 8);
@@ -224,12 +224,12 @@ fn shared_reporting_orders_multi_key_changes_and_resyncs_superseded_slots() {
         };
         c.status.handle(&on, 0);
         observe(c, 0, 0x17e, &[9, 2, 0x19, 2, 0, 0x22, 4, 5], 1);
-        for (seq, key) in [(1u64, 0x19), (2, 0x22)] {
+        for (seq, key) in [(1u32, 0x19), (2, 0x22)] {
             let r = c.status.report().unwrap();
             let data = &r.payload()[5..];
             assert_eq!(data[0], 1);
-            assert_eq!(&data[2..10], &seq.to_le_bytes());
-            assert_eq!(data[22], key);
+            assert_eq!(&data[2..6], &seq.to_le_bytes());
+            assert_eq!(data[18], key);
         }
         observe(c, 0, 0x17e, &[9, 1, 0x22, 4, 5], 2);
         assert!(c.status.report().is_none());
@@ -443,12 +443,12 @@ fn stage_refresh_leaves_room_for_peers_and_only_actual_reports_repair_rows() {
             .unwrap();
         let end = ms + 600;
         c.status_probe_sent(0, end);
-        assert!(rows(c).iter().all(|r| r[12] == 1));
+        assert!(rows(c).iter().all(|r| r[8] == 1));
         c.observe(0, &frame(0x367, 2, &[1, 0, 0]), end + 800, false);
         c.observe(0, &frame(0x367, 6, &[1, 0, 0]), end + 1100, false);
         let list = rows(c);
         assert_eq!(list.len(), 3);
-        assert_eq!(list.iter().filter(|r| r[12] == 1).count(), 1);
+        assert_eq!(list.iter().filter(|r| r[8] == 1).count(), 1);
         for t in (end + 1200..end + 15_000).step_by(8) {
             assert!(!c.warm_due(0, t));
             assert!(c.next_status_probe(0, t).is_none());
@@ -546,7 +546,7 @@ fn master_presence_maps_and_empty_heartbeats_survive_pool_compaction() {
         let values = rows(c);
         assert_eq!(values.len(), 3);
         for end in [&[0xff, 3][..], &[0xff, 3, 1, 2, 3], &[0, 2, 2]] {
-            assert!(values.iter().any(|r| &r[16..] == end));
+            assert!(values.iter().any(|r| &r[12..] == end));
         }
     });
 }

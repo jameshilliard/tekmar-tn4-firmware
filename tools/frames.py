@@ -70,7 +70,7 @@ class Decoder:
 
 
 def describe(data):
-    if data[:1] == b"\x05" and len(data) == 10 and 0 < data[1] < 32:
+    if data[:1] == b"\x05" and len(data) == 6 and 0 < data[1] < 32:
         mask = data[1]
         lost = int.from_bytes(data[2:], "little")
         if lost >= mask.bit_count():
