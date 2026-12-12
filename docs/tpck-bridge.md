@@ -417,7 +417,7 @@ Request `544BF014` with one of these bodies:
 
 | Request body | Response body (little endian) |
 | --- | --- |
-| Empty | Four u32 microsecond maxima: complete service pass, capture/receive and housekeeping, foreground line service, UART and host processing including executor yield. |
+| Empty | Four u32 microsecond maxima: complete service pass, receive dispatch and housekeeping, foreground line service, UART and host processing including executor yield. |
 | Port u8 (0..4) | Same port, then four u32: maximum active half-bit service interval (us), interval at last missed deadline (us), lateness at that deadline (us), uptime at the miss (ms, wraps). |
 
 Maxima are independent high-water marks since boot; they need not be from
@@ -569,7 +569,7 @@ selection; a subsequent host can read or replace it without switching modes.
 | Port 0..4: receive | 01 stuffing, 02 CRC, 03 CRC delimiter, 04 bad end, 05 valid frame without link ACK (can include own echo), 06 early start, 07 onset of stuck dominant, 08 local link response drive fault |
 | Port 0..4: transmit | 09 no ACK, 0A arbitration lost, 0B echo mismatch, 0C bad end, 0D missed timing, 0E pin unavailable |
 | Port 0..4: output loss | 0F Raw valid record dropped, 10 Raw invalid record dropped, 11 Normal trace dropped, 12 Normal block or status part dropped. The first three match PortDrops and NormalTrace. |
-| Port 0..4: capture loss | 13 timer edge queue overrun. Counts discarded batches, not frames. No source address can be attributed to a lost edge. |
+| Port 0..4: capture loss | 13 receive buffer overrun. The interrupt handler retained the previous frame or invalid capture. Counts overrun incidents, not the number of lost frames. |
 | Gateway (5) | 80 UART overrun, 81 parity, 82 framing, 83 break, 84 TPCK checksum, 85 TPCK framing, 86 new SOF interrupting a partial packet, 87 pending address-change notice evicted, 88 UART output record could not be queued |
 
 Counters start at boot, not at subscription. Enabling does not replay old

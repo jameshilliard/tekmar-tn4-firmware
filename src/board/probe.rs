@@ -1,4 +1,4 @@
-//! Timer capture and active TX at IRQ priority; decode in the foreground.
+//! Link timing and framing at IRQ priority; device handling in the foreground.
 use super::{
     PCONP, PINSEL0,
     lpc2146::{PRESCALE_MICROSECONDS, gpio, timer},
@@ -7,7 +7,7 @@ use super::{
 use core::{cell::Cell, future::poll_fn, task::Poll};
 use critical_section::Mutex;
 use embassy_executor::raw;
-use tekmar_tn4_firmware::tn4::{Edges, PORT_COUNT};
+use tekmar_tn4_firmware::tn4::PORT_COUNT;
 
 const TIMERS: [usize; 2] = [timer::TIMER0, 0xe000_8000];
 const IR: usize = 0;
@@ -46,6 +46,28 @@ impl CaptureInput {
             channel,
         }
     }
+    fn capture_flag(self) -> u32 {
+        1 << (timer::FIRST_CAPTURE_IRQ + self.channel)
+    }
+
+    fn capture(self, pending: u32) -> Option<(u32, bool)> {
+        let flag = self.capture_flag();
+        if pending & flag == 0 {
+            return None;
+        }
+        let t = self.timer.base();
+        let at = self.timestamp();
+        write(t + IR, flag);
+        let shift = timer::CAPTURE_FIELD_BITS * self.channel;
+        let ccr = read(t + CCR);
+        let high = ccr & (timer::CAPTURE_RISING << shift) != 0;
+        write(
+            t + CCR,
+            (ccr & !(timer::CAPTURE_FIELD_MASK << shift)) | (next_edge_flags(high) << shift),
+        );
+        Some((at, high))
+    }
+
     fn timestamp(self) -> u32 {
         read(self.timer.base() + CR0 + size_of::<u32>() * self.channel)
     }
@@ -70,8 +92,6 @@ fn next_edge_flags(high: bool) -> u32 {
 }
 
 static LINE_TASK: Mutex<Cell<Option<raw::TaskRef>>> = Mutex::new(Cell::new(None));
-static EDGES: [Mutex<Cell<Edges>>; PORT_COUNT] =
-    [const { Mutex::new(Cell::new(Edges::EMPTY)) }; PORT_COUNT];
 
 pub(crate) fn wake_lines() {
     // The initial spawn has already queued the first poll. Subsequent
@@ -89,35 +109,9 @@ pub(crate) fn line_task(_: ()) -> impl Future<Output = ()> {
                 .borrow(cs)
                 .set(raw::try_task_from_waker(cx.waker()));
             matches::dispatch(pending, cs);
-            capture_edges(pending, cs);
         });
         Poll::<()>::Pending
     })
-}
-
-// Keep the receive batch off the stack during TX bit generation.
-#[inline(never)]
-fn capture_edges(pending: [u32; 2], cs: critical_section::CriticalSection<'_>) {
-    for (input, queue) in INPUTS.iter().zip(&EDGES) {
-        let flag = 1 << (timer::FIRST_CAPTURE_IRQ + input.channel);
-        if pending[input.timer as usize] & flag == 0 {
-            continue;
-        }
-        let t = input.timer.base();
-        let at = input.timestamp();
-        write(t + IR, flag);
-        let shift = timer::CAPTURE_FIELD_BITS * input.channel;
-        let ccr = read(t + CCR);
-        let high = ccr & (timer::CAPTURE_RISING << shift) != 0;
-        write(
-            t + CCR,
-            (ccr & !(timer::CAPTURE_FIELD_MASK << shift)) | (next_edge_flags(high) << shift),
-        );
-        let cell = queue.borrow(cs);
-        let mut batch = cell.get();
-        batch.push(at, high);
-        cell.set(batch);
-    }
 }
 
 pub struct Capture {
@@ -165,10 +159,15 @@ impl Capture {
         for (t, ccr) in TIMERS.into_iter().zip(captures) {
             write(t + IR, timer::CLEAR_ALL_IRQS);
             write(t + CCR, ccr);
+        }
+        saved
+    }
+
+    fn enable(&self) {
+        for t in TIMERS {
             write(t + TCR, timer::ENABLE);
         }
         crate::runtime::enable();
-        saved
     }
 }
 
@@ -179,6 +178,7 @@ pub(crate) use stream::{BootResources, run};
 impl Drop for Capture {
     fn drop(&mut self) {
         crate::runtime::disable();
+        matches::stop();
         for t in TIMERS {
             write(t + CCR, 0);
             write(t + MCR, 0);

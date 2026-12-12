@@ -15,6 +15,12 @@ impl LinkResponse {
         self.flag.is_some() || self.release.is_some()
     }
 
+    pub(super) fn deadline(&self, ack_slot: Option<u32>) -> Option<u32> {
+        self.release
+            .or(self.flag)
+            .or(ack_slot.filter(|at| Some(*at) != self.handled_ack))
+    }
+
     /// Normal mode only. Ignore our flag and consume the delimiter before receiving again.
     pub fn recover(&mut self, rx: &mut Receiver, next_bit: u32) {
         if !rx.recovering() {

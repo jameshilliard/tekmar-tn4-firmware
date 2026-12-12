@@ -1,9 +1,8 @@
-//! Listen-only tN4 link decoder. Logic high is dominant; idle is low.
+//! tN4 link decoder and line responses. Logic high is dominant; idle is low.
 
 use crate::tpck::capture::invalid;
 pub mod block;
-mod edges;
-pub use edges::Edges;
+pub mod link;
 pub mod message;
 mod response;
 pub(crate) mod snowmelt;
@@ -224,11 +223,23 @@ impl Receiver {
         )
     }
 
+    /// Once the level is stable only a capture can change the state. Do
+    /// not replay an arbitrarily long idle interval inside an interrupt.
+    fn next_sample(&self) -> Option<u32> {
+        if self.idle() || self.level && self.stuck_dominant() {
+            None
+        } else {
+            Some(self.sample_us)
+        }
+    }
+
     /// Sample at bit centers, re-centering on each captured transition.
     /// Advance up to the edge with the *previous* level before installing it.
     pub fn edge(&mut self, time: u32, high: bool, emit: impl FnMut(Frame<'_>)) {
         self.stats.edges = self.stats.edges.saturating_add(1);
-        self.advance(time, emit);
+        if self.next_sample().is_some() {
+            self.advance(time, emit);
+        }
         self.level = high;
         self.edge_us = time;
         self.sample_us = time.wrapping_add(SAMPLE_OFFSET_US);

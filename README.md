@@ -85,36 +85,40 @@ This skips an already-current build and verifies the revision after an update.
 
 The ARM7TDMI port uses two Embassy executors. Reset provides each with a
 permanent task slot. The foreground bridge owns UART framing, mode changes,
-line decoding, TX admission, ROM handoff and the front panel. It yields after
+device decoding, TX admission, ROM handoff and the front panel. It yields after
 each bounded service pass. A non-nested IRQ executor can preempt that work
 on its own stack. Its software wake is cleared before polling so a wake
 during a poll schedules another pass.
 
-Timer0 and Timer1 interrupts run the line task. It reads each
-latched edge time, arms the opposite polarity and queues up to four edges
-per port. The foreground takes a batch under a short critical section and
-decodes it with interrupts enabled. On overrun it discards any incomplete
-frame, flags the port for cache repair and waits for idle.
+Timer0 and Timer1 run the interrupt-level link task. Each physical port
+has a capture channel (CAPn) and a match channel (MRn) on the same free-
+running 1 MHz timer. A captured transition recenters the bit clock. The
+next match samples a bit or changes the output. A stable idle or stuck
+line needs no periodic interrupt; its next edge wakes the receiver.
 
-Each physical line uses the matching CAPn and MRn channels of its timer.
-After the foreground drives SOF it transfers the existing sender slot to
-the interrupt executor. Timer matches sample the line and drive bit edges
-at 1,250 us intervals, without resetting the capture timer. Deadlines advance
-from the previous target, not from interrupt arrival. An active frame cannot
-be cancelled or replaced. The IRQ releases the pin on completion, including
-arbitration loss or a missed deadline. Incoming link ACK and recovery pulses
-remain foreground work.
+The interrupt task removes stuffing and checks CRC and framing. After a
+valid CRC delimiter it drives an eligible ACK for one bit. Normal-mode
+faults can drive a six-bit recovery flag. Raw mode does not send recovery
+flags and only ACKs on explicitly selected ports. An active sender owns
+its line: the gateway never acknowledges its own frame. Both response
+edges use the original slot boundaries, not foreground service times.
+
+After the foreground drives SOF, the interrupt task owns the existing
+sender slot. It alternates sampling and driving every 1,250 us. Active
+frames cannot be cancelled or replaced. The IRQ releases the pin on
+completion, arbitration loss or a missed deadline. A Normal transmit
+fault can schedule recovery without waiting for the foreground.
 
 After servicing the lines the bridge checks the independent 1 MHz PWM
 counter for a panel sample, even under UART backpressure. Samples are at
 least 20 ms apart across counter wraps. A delayed pass takes one physical
 sample, not several catch-up samples.
 
-The bridge snapshots completed frames from all receivers before
-running the inventory handlers. It takes back completed sender slots and
-publishes results after older receive records.
-New frames still start later in the pass. In Normal mode, received reports
-and address changes are applied before a queued transmission can start.
+Each port retains one complete frame or invalid capture for the foreground.
+An overrun preserves the older record, flags capture loss and requests
+cache repair. The foreground processes records before publishing transmit
+results. It rechecks the line before admitting a sender so an unread
+report or an in-progress response cannot be overtaken.
 
 `make check-ram` optionally builds and emulates an SRAM-linked image at
 `0x40001000` while the firmware fits its 24 KiB region. This is not a CI or

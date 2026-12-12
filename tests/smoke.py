@@ -198,6 +198,47 @@ def run(path, ram, fast=False, *, board, normal_reads=False, client_script=None,
         _, t, ch, _ = PORTS[port]
         return timers[t].get(0x14, 0) & (1 << (3 * ch))
 
+    def feed_edges():
+        while edges and edges[0][0] <= clock:
+            at, p, high = edges.popleft()
+            external[p] = high
+            level(p, high or peer_ack[p] or bool(gpio[0] & pins & 1 << PORTS[p][3]), at)
+
+    response_stalls = set()
+
+    def stall_response(at, ports, *, bad_crc=False):
+        # Freeze the foreground before the final CRC sample. Only timer
+        # interrupts may run until the last physical release.
+        assert irq.before_resume is None
+        observed = observed_flags if bad_crc else received_rx_acks
+        targets = {(p, at) for p in ports}
+        first = None
+
+        def step():
+            nonlocal clock, first
+            if clock < at - 5000:
+                return
+            if first is None:
+                first = clock
+                assert first < at - 3750
+            if targets <= observed:
+                assert clock - first > (15000 if bad_crc else 2500)
+                response_stalls.add("flag" if bad_crc else "ack")
+                irq.before_resume = None
+                return
+            if not irq.status():
+                times = [timers[t][0x18 + ch * 4] for p, (_, t, ch, _) in enumerate(PORTS)
+                         if match_enabled(p)]
+                if edges:
+                    times.append(edges[0][0])
+                assert times and clock < min(times) < at + 17000, (clock, at, times)
+                clock = min(times)
+                irq.advance(clock)
+                feed_edges()
+                assert irq.status(), (at, clock, targets - observed)
+
+        irq.before_resume = step
+
     def five_line_stall():
         # During a base Raw broadcast, advance to four successive half-bit
         # deadlines while the foreground is stalled at one instruction. All
@@ -205,7 +246,7 @@ def run(path, ram, fast=False, *, board, normal_reads=False, client_script=None,
         nonlocal clock, burst_matches
         due = [timers[t][0x18 + 4 * ch] for p, (_, t, ch, _) in enumerate(PORTS)
                if match_enabled(p)]
-        if len(due) != len(PORTS):
+        if len(due) != len(PORTS) or not all(driven):
             assert not burst_matches
             return
         assert max(due) - min(due) < 500, due
@@ -322,6 +363,7 @@ def run(path, ram, fast=False, *, board, normal_reads=False, client_script=None,
                 phase = "offline-traffic"
                 end = inject(bytes.fromhex("123420c1 a5"), 1)
                 connect_at = inject(bytes.fromhex("12342101 a5"), 1, after=end, bad_crc=True)
+                stall_response(connect_at - 18 * 2500, [1], bad_crc=True)
                 return
             if len(actual) < 4:
                 return
@@ -579,7 +621,9 @@ def run(path, ram, fast=False, *, board, normal_reads=False, client_script=None,
                     uc.emu_stop()
                     return clock
                 if (phase == "timing-miss" and not miss_injected
-                        and driven[TIMING_PORT] == ["1"] and match_enabled(TIMING_PORT)):
+                        and driven[TIMING_PORT] == ["1"] and match_enabled(TIMING_PORT)
+                        and not any(p == TIMING_PORT and abs(at - drive_start[p]) < 625
+                                    for p, at in expected_flags | expected_rx_acks)):
                     # A background send or recovery pulse may be finishing
                     # when the request is accepted. Stall at the next TX SOF.
                     clock += TIMING_STALL_US
@@ -666,14 +710,12 @@ def run(path, ram, fast=False, *, board, normal_reads=False, client_script=None,
                         # before a waiting gateway can claim the idle line.
                         end = inject(bytes.fromhex("12300001 ca"), p,
                                      after=end - (18 - 14) * 2500, turnaround=0)
+                    stall_response(clock + (len(protected_bits(BODY)) + 1) * 2500, range(len(PORTS)))
                     ordered = sorted(edges)
                     edges.clear()
                     edges.extend(ordered)
                     trace_check_at, trace_resume = end + 10_000, end + 40_000
-                while edges and edges[0][0] <= clock:
-                    at, p, high = edges.popleft()
-                    external[p] = high
-                    level(p, high or peer_ack[p] or bool(gpio[0] & pins & 1 << PORTS[p][3]), at)
+                feed_edges()
                 while panel_edges and panel_edges[0][0] <= clock:
                     _, down = panel_edges.popleft()
                     gpio[0x14] = gpio[0x14] & ~button if down else gpio[0x14] | button
@@ -691,7 +733,19 @@ def run(path, ram, fast=False, *, board, normal_reads=False, client_script=None,
             return clock
         return timers[t].get(off, 0)
 
+    missed_compare = False
+
     def timer_write(uc, off, size, value, t):
+        nonlocal clock, missed_compare
+        # Program the first invalid frame's flag release one tick too late
+        # for a hardware match. Only a software wake can release it on time.
+        if (phase == "offline-traffic" and not missed_compare and t == 1 and
+                off == 0x1c and (1, value - 6 * 2500) in expected_flags):
+            assert clock < value
+            clock = value + 1
+            irq.advance(clock)
+            assert not timers[t].get(0, 0) & 2
+            missed_compare = True
         timers[t][off] = timers[t].get(off, 0) & ~value if off == 0 else value
 
     for t, addr in enumerate((0xE0004000, 0xE0008000)):
@@ -957,7 +1011,7 @@ def run(path, ram, fast=False, *, board, normal_reads=False, client_script=None,
                         assert phase == "timing-query" and data[5:] == TIMING_QUERY
                         phase = "timing-miss"
                     else:
-                        assert data[0] == 2 and data[5:] == bytes([TIMING_PORT, 3, 5])
+                        assert data[0] == 2 and data[5:] == bytes([TIMING_PORT, 3, 5]), (data.hex(), miss_injected, miss_released, list(wire_log)[-4:])
                         assert miss_injected and miss_released
                         phase = "timing-report"
                         extension(0x14, bytes([TIMING_PORT]))
@@ -1785,7 +1839,7 @@ def run(path, ram, fast=False, *, board, normal_reads=False, client_script=None,
     # bound simulated time, arbitration and ACK-slot timing independently.
     cpu.emu_start(base, 0xFFFFFFFF, count=1_650_000_000)
     full_bus = not (normal_reads or timer_trial or warmup or baud_trial or client_script is not None)
-    irq_free = irq.check(cpu, stopped=entered, all_timers=full_bus)
+    irq_free = irq.check(cpu, stopped=entered, all_timers=full_bus, rescheduled=missed_compare)
     if client_script is None:
         print(f"ARM IRQ: {irq.entries} exceptions, untouched IRQ stack {irq_free} bytes")
     painted = bytes(cpu.mem_read(floor, top - floor))
@@ -1823,8 +1877,11 @@ def run(path, ram, fast=False, *, board, normal_reads=False, client_script=None,
         return
     if normal_reads:
         assert boot_port_checked
+        assert missed_compare
+        assert response_stalls == {"flag", "ack"}, response_stalls
         assert phase == "normal-complete" and not traces and not any(exchanges), (phase, actual[-8:])
         assert received_rx_acks == expected_rx_acks and observed_flags == expected_flags
+        print("ARM IRQ: five simultaneous ACKs and bad-CRC flag through foreground stalls; missed compare rescheduled")
         print(f"ARM Normal: offline counters, addressed reads, multipart status, guarded writes, announcements, stage and service frames, silent peer, snow inventory, missed deadline; untouched stack {free} bytes")
         return
     assert entered, (clock, phase, [len(x) for x in exchanges], results, actual[-10:],

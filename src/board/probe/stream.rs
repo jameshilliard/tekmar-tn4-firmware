@@ -2,16 +2,16 @@ use super::super::baud::{Acquisition, Decoder};
 use super::super::lpc2146::uart0;
 use super::super::output::{Kind, Output};
 use super::super::panel::Panel;
-use super::super::transmit::{Attempt, LineDriver};
-use super::matches::{self, Line};
-use super::{Capture, CaptureInput, EDGES, INPUTS, TC, TIMERS, read};
+use super::super::transmit::Attempt;
+use super::matches::{self, Channel, Line, LineState};
+use super::{Capture, CaptureInput, INPUTS, TC, TIMERS, read};
 use core::mem::MaybeUninit;
 use tekmar_tn4_firmware::block_cache::{
     Cache, Key, Layout, Routes, SLOTS, State, StatusCache, Store, Values,
 };
 use tekmar_tn4_firmware::diagnostics::errors::{ALL_SOURCES, ErrorBook, HostError, LineError};
 use tekmar_tn4_firmware::diagnostics::timing::LinkTiming;
-use tekmar_tn4_firmware::tn4::{ALL_PORTS_MASK, LAST_PORT, MAX_BYTES, PORT_COUNT};
+use tekmar_tn4_firmware::tn4::{ALL_PORTS_MASK, LAST_PORT, PORT_COUNT};
 use tekmar_tn4_firmware::tpck::{capture, raw, trace};
 const MOVE_QUEUE_CAPACITY: usize = 128;
 use embassy_futures::yield_now;
@@ -21,88 +21,12 @@ use tekmar_tn4_firmware::{
     inventory::{AddressMove, Answer, BlockProbe, Broadcast, Inventory, LineProbe, NormalLine},
     normal_read::{NormalOperation, outcome_byte},
     tn4::{
-        Frame, LinkResponse, Receiver, Trailer,
+        link::Inbox,
         tx::{Mode, Outcome, Request},
     },
     tpck,
     trpc::{AfterDrain, BridgeError, Call, Reply, method, service},
 };
-
-pub struct Receivers<'a> {
-    _capture: Capture,
-    rx: &'a mut [Receiver; PORT_COUNT],
-}
-
-impl<'a> Receivers<'a> {
-    pub fn start(storage: &'a mut MaybeUninit<[Receiver; PORT_COUNT]>) -> Self {
-        let capture = Capture::arm();
-        let high = INPUTS.map(|input| capture.initial & (1 << input.pin) != 0);
-        // Construct each decoder at its permanent address, not a port-sized
-        // temporary array on the foreground stack.
-        let slots = storage.as_mut_ptr().cast::<Receiver>();
-        for (p, level) in high.into_iter().enumerate() {
-            // SAFETY: high and the array have exactly PORT_COUNT entries.
-            unsafe {
-                slots.add(p).write(Receiver::starting_at(level));
-            }
-        }
-        Self {
-            // SAFETY: the loop initialized every element of this exclusive store.
-            rx: unsafe { storage.assume_init_mut() },
-            _capture: capture,
-        }
-    }
-
-    pub fn poll(&mut self, now: [u32; 2], mut report: impl FnMut(usize, Frame<'_>)) -> u8 {
-        let mut overrun = 0;
-        for (port, ((input, queue), rx)) in INPUTS
-            .iter()
-            .zip(&EDGES)
-            .zip(self.rx.iter_mut())
-            .enumerate()
-        {
-            // Do not mask IRQs while sampling bits or handling complete frames.
-            let batch = critical_section::with(|cs| queue.borrow(cs).take());
-            let mut emit = |f: Frame<'_>| report(port, f);
-            if !batch.drain(rx, &mut emit) {
-                overrun |= 1 << port;
-            }
-            rx.advance(now[input.timer as usize], emit);
-        }
-        overrun
-    }
-}
-
-struct CapturedFrame {
-    bytes: [u8; MAX_BYTES],
-    len: u8,
-    flags: u8,
-    observed: bool,
-}
-
-impl CapturedFrame {
-    const EMPTY: Self = Self {
-        bytes: [0; MAX_BYTES],
-        len: 0,
-        flags: 0,
-        observed: false,
-    };
-
-    fn save(&mut self, frame: Frame<'_>) {
-        self.observed = true;
-        if matches!(frame.trailer, Trailer::Ack | Trailer::NoAck) {
-            // One edge batch per line cannot delimit two valid frames.
-            let Some(dest) = self.bytes.get_mut(..frame.bytes.len()) else {
-                self.len = 0;
-                return;
-            };
-            dest.copy_from_slice(frame.bytes);
-            self.len = frame.bytes.len() as u8;
-            self.flags = (u8::from(frame.trailer == Trailer::Ack) * capture::ACK)
-                | (u8::from(frame.early_start) * capture::EARLY_START);
-        }
-    }
-}
 
 #[derive(Clone, Copy)]
 enum NormalTx {
@@ -138,6 +62,7 @@ impl NormalTx {
 fn raw_attempt(
     p: usize,
     body: Option<&[u8]>,
+    available: bool,
     errors: &mut ErrorBook,
     ms: u32,
 ) -> Result<Attempt, u8> {
@@ -147,7 +72,7 @@ fn raw_attempt(
     let input = INPUTS.get(p).ok_or(raw::rejected::INVALID_BODY)?;
     Attempt::new(
         &req,
-        input.pin,
+        available,
         read(input.timer.base() + TC),
         Mode::Raw,
         errors,
@@ -157,13 +82,13 @@ fn raw_attempt(
 }
 
 pub(crate) struct BootResources {
-    receivers: &'static mut MaybeUninit<[Receiver; PORT_COUNT]>,
+    receivers: &'static mut [MaybeUninit<Channel>; PORT_COUNT],
     cache: Cache<'static>,
     inventory: &'static mut Inventory,
     moves: &'static mut heapless::Deque<AddressMove, MOVE_QUEUE_CAPACITY>,
     errors: &'static mut ErrorBook,
     reads: &'static mut [NormalOperation; PORT_COUNT],
-    received: &'static mut [CapturedFrame; PORT_COUNT],
+    received: &'static mut [Inbox; PORT_COUNT],
     out: &'static mut Output,
     sending: &'static mut [Option<Attempt>; PORT_COUNT],
 }
@@ -173,7 +98,8 @@ impl BootResources {
     /// Only the reset entry may call this, once, after initializing all RAM banks.
     pub(crate) unsafe fn from_reset() -> Self {
         use crate::reset_resource;
-        static mut DECODERS: MaybeUninit<[Receiver; PORT_COUNT]> = MaybeUninit::uninit();
+        static mut DECODERS: [MaybeUninit<Channel>; PORT_COUNT] =
+            [const { MaybeUninit::uninit() }; PORT_COUNT];
         #[unsafe(link_section = ".low_bss")]
         static mut BLOCKS: [Key; SLOTS] = [Key::EMPTY; SLOTS];
         static mut VALUES: Values = Values::EMPTY;
@@ -195,8 +121,7 @@ impl BootResources {
         static mut READS: [NormalOperation; PORT_COUNT] =
             [const { NormalOperation::EMPTY }; PORT_COUNT];
         #[unsafe(link_section = ".low_bss")]
-        static mut RECEIVED: [CapturedFrame; PORT_COUNT] =
-            [const { CapturedFrame::EMPTY }; PORT_COUNT];
+        static mut RECEIVED: [Inbox; PORT_COUNT] = [const { Inbox::EMPTY }; PORT_COUNT];
         #[unsafe(link_section = ".bss.uart_output")]
         static mut OUTPUT: Output = Output::EMPTY;
         #[unsafe(link_section = ".low_bss")]
@@ -252,7 +177,9 @@ pub(crate) async fn run(resources: BootResources) -> ! {
     let mut uart = super::super::UartRx::default();
     let mut stuck = [false; PORT_COUNT];
     inventory.set_reporting(panel.reporting_at_boot(), 0);
-    let mut bus = Receivers::start(receivers);
+    let bus = Capture::arm();
+    let mut lines = matches::install(receivers, received, bus.initial, errors);
+    bus.enable();
     let mut decoder = Decoder::default();
     #[cfg(feature = "485")]
     let mut stock_queue = tpck::host485::NativeQueue::EMPTY;
@@ -262,10 +189,6 @@ pub(crate) async fn run(resources: BootResources) -> ! {
     let mut reboot = false;
     let mut occupied = [false; PORT_COUNT];
     let mut owner = [NormalTx::Idle; PORT_COUNT];
-    let mut response: [LinkResponse; PORT_COUNT] =
-        core::array::from_fn(|_| LinkResponse::default());
-    let mut response_pin: [Option<LineDriver>; PORT_COUNT] = core::array::from_fn(|_| None);
-    let mut ack_mask = 0u8;
     let mut uptime = Uptime::default();
     let mut timing = LinkTiming::EMPTY;
     let mut last_service = None;
@@ -278,14 +201,6 @@ pub(crate) async fn run(resources: BootResources) -> ! {
         let seconds = time.seconds;
         cache.presence_time(seconds);
         let now = TIMERS.map(|t| read(t + TC));
-        let overrun = bus.poll(now, |p, frame| {
-            if let Some(slot) = received.get_mut(p) {
-                slot.save(frame);
-            }
-        });
-        for (port, line) in sending.iter_mut().enumerate() {
-            line.collect(port);
-        }
         let maintenance = !raw && !reboot && last_service != Some(seconds);
         if maintenance {
             last_service = Some(seconds);
@@ -300,16 +215,30 @@ pub(crate) async fn run(resources: BootResources) -> ! {
                 }
             }
         }
-        for (p, frame) in received.iter_mut().enumerate() {
-            if overrun & (1 << p) != 0 {
+        for p in 0..PORT_COUNT {
+            let Some(frame) = sending[p].collect(p, &mut lines[p]) else {
+                continue;
+            };
+            if frame.overrun {
                 receive_gap(&mut cache, inventory.line(p), p, time);
                 errors.line(p, LineError::CaptureOverrun, time.millis);
             }
-            if !core::mem::take(&mut frame.observed) {
-                continue;
+            if frame.observed {
+                panel.observe(p);
             }
-            panel.observe(p);
-            let len = usize::from(core::mem::take(&mut frame.len));
+            if frame.drive_fault {
+                receive_gap(&mut cache, inventory.line(p), p, time);
+                errors.line(p, LineError::ResponseDrive, time.millis);
+                inventory.line(p).sent(Outcome::EchoMismatch);
+            }
+            if frame.gap {
+                receive_gap(&mut cache, inventory.line(p), p, time);
+                errors.line(p, LineError::EarlyStart, time.millis);
+                if !raw && !reboot && !frame.local {
+                    inventory.line(p).start_backoff();
+                }
+            }
+            let len = usize::from(frame.len);
             if len == 0 {
                 continue;
             }
@@ -319,7 +248,33 @@ pub(crate) async fn run(resources: BootResources) -> ! {
                 errors.line(p, LineError::BadEnd, time.millis);
                 continue;
             };
-            let local_echo = sending[p].owns_received_frame();
+            let local_echo = frame.local;
+            if frame.reason != 0 {
+                if !local_echo {
+                    cache.store.traffic.invalid(p);
+                    receive_gap(&mut cache, inventory.line(p), p, time);
+                }
+                let code = match frame.reason {
+                    capture::invalid::STUFFING => LineError::Stuffing,
+                    capture::invalid::CRC => LineError::Crc,
+                    capture::invalid::CRC_DELIMITER => LineError::CrcDelimiter,
+                    _ => LineError::BadEnd,
+                };
+                errors.line(p, code, time.millis);
+                let [lo, hi] = frame.bits.to_le_bytes();
+                let parts: [&[u8]; 2] = [&[frame.reason, lo, hi], body];
+                if raw && raw_extensions {
+                    out.capture(Kind::Invalid(p as u8), true, parts, time.millis, errors);
+                } else if !raw && !reboot && !local_echo {
+                    if trace_mask & (1 << p) != 0 {
+                        out.trace(capture::INVALID, p, time.millis, parts, errors);
+                    }
+                    if !frame.gap && !frame.drive_fault {
+                        inventory.line(p).frame_error();
+                    }
+                }
+                continue;
+            }
             if frame.flags & capture::ACK == 0 {
                 errors.line(p, LineError::RxNoAck, time.millis);
             }
@@ -382,52 +337,7 @@ pub(crate) async fn run(resources: BootResources) -> ! {
         }
         timing.end_receive(crate::board::panel::now());
         for p in 0..PORT_COUNT {
-            let listening = !reboot && !sending[p].started();
-            let mut fault_at = bus.rx[p].take_drive_fault();
-            if fault_at.is_some() {
-                receive_gap(&mut cache, inventory.line(p), p, time);
-                errors.line(p, LineError::ResponseDrive, time.millis);
-                inventory.line(p).sent(Outcome::EchoMismatch);
-            }
-            if let Some(at) = bus.rx[p].take_gap_fault() {
-                receive_gap(&mut cache, inventory.line(p), p, time);
-                errors.line(p, LineError::EarlyStart, time.millis);
-                if !raw && listening {
-                    inventory.line(p).start_backoff();
-                    fault_at = Some(at);
-                }
-            }
-            if let Some(fault) = bus.rx[p].take_failure() {
-                if !sending[p].started() {
-                    cache.store.traffic.invalid(p);
-                    receive_gap(&mut cache, inventory.line(p), p, time);
-                }
-                let code = match fault.reason {
-                    capture::invalid::STUFFING => LineError::Stuffing,
-                    capture::invalid::CRC => LineError::Crc,
-                    capture::invalid::CRC_DELIMITER => LineError::CrcDelimiter,
-                    capture::invalid::BAD_END => LineError::BadEnd,
-                    _ => LineError::BadEnd,
-                };
-                errors.line(p, code, time.millis);
-                let [lo, hi] = fault.bits.to_le_bytes();
-                let parts: [&[u8]; 2] = [&[fault.reason, lo, hi], fault.bytes];
-                if raw && raw_extensions {
-                    out.capture(Kind::Invalid(p as u8), true, parts, time.millis, errors);
-                } else if !raw && listening {
-                    if trace_mask & (1 << p) != 0 {
-                        out.trace(capture::INVALID, p, time.millis, parts, errors);
-                    }
-                    if fault_at.is_none() {
-                        inventory.line(p).frame_error();
-                        fault_at = Some(fault.next_bit);
-                    }
-                }
-            }
-            if let Some(at) = fault_at {
-                response[p].recover(&mut bus.rx[p], at);
-            }
-            if bus.rx[p].stuck_dominant() {
+            if lines[p].stuck {
                 if !stuck[p] {
                     receive_gap(&mut cache, inventory.line(p), p, time);
                     errors.line(p, LineError::StuckDominant, time.millis);
@@ -442,7 +352,7 @@ pub(crate) async fn run(resources: BootResources) -> ! {
             let counter = INPUTS[p].timer.base() + TC;
             let t = read(counter);
             let mut may_start =
-                raw || inventory.line(p).may_start(t, bus.rx[p].idle()) && !bus.rx[p].recovering();
+                raw || inventory.line(p).may_start(t, lines[p].idle) && !lines[p].recovering;
             if !raw && !reboot {
                 let foreground = inventory.has_command(p) || inventory.has_broadcast(p);
                 let read_active = read_mask & (1 << p) != 0;
@@ -480,8 +390,8 @@ pub(crate) async fn run(resources: BootResources) -> ! {
                     NormalTx::Broadcast(tx) => inventory.stale_broadcast(p, tx, seconds),
                 };
                 if cancel && sending[p].queued() {
-                    if response[p].busy() {
-                        // The queued sender still owns the response pin; never start its stale frame.
+                    if lines[p].busy {
+                        // A link response has priority over this stale request.
                         may_start = false;
                     } else {
                         sending[p].set(None);
@@ -508,13 +418,12 @@ pub(crate) async fn run(resources: BootResources) -> ! {
                 if !foreground
                     && !host_read
                     && sending[p].empty()
-                    && !response[p].busy()
+                    && !lines[p].busy
                     && let Some(req) = stock_queue.take(p)
                 {
-                    response_pin[p] = None;
                     sending[p].set(Attempt::new(
                         &req,
-                        INPUTS[p].pin,
+                        lines[p].available,
                         t,
                         Mode::Normal,
                         errors,
@@ -528,12 +437,12 @@ pub(crate) async fn run(resources: BootResources) -> ! {
                 }
                 if (foreground || host_read || discovery.is_some() || inventory.has_reads(p))
                     && sending[p].empty()
-                    && !response[p].busy()
+                    && !lines[p].busy
                 {
                     if let Some(req) = inventory.command_frame(p) {
                         sending[p].set(Attempt::new(
                             &req,
-                            INPUTS[p].pin,
+                            lines[p].available,
                             t,
                             Mode::Normal,
                             errors,
@@ -553,7 +462,7 @@ pub(crate) async fn run(resources: BootResources) -> ! {
                             let req = tx.frame(p as u8)?;
                             let attempt = Attempt::new(
                                 &req,
-                                INPUTS[p].pin,
+                                lines[p].available,
                                 t,
                                 Mode::Normal,
                                 errors,
@@ -570,7 +479,7 @@ pub(crate) async fn run(resources: BootResources) -> ! {
                     {
                         sending[p].set(Attempt::new(
                             &req,
-                            INPUTS[p].pin,
+                            lines[p].available,
                             t,
                             Mode::Normal,
                             errors,
@@ -588,7 +497,7 @@ pub(crate) async fn run(resources: BootResources) -> ! {
                     {
                         sending[p].set(Attempt::new(
                             &req,
-                            INPUTS[p].pin,
+                            lines[p].available,
                             t,
                             Mode::Normal,
                             errors,
@@ -604,7 +513,7 @@ pub(crate) async fn run(resources: BootResources) -> ! {
                     {
                         sending[p].set(Attempt::new(
                             &req,
-                            INPUTS[p].pin,
+                            lines[p].available,
                             t,
                             Mode::Normal,
                             errors,
@@ -617,9 +526,9 @@ pub(crate) async fn run(resources: BootResources) -> ! {
                 }
                 if cache_idle
                     && sending[p].empty()
-                    && !response[p].busy()
+                    && !lines[p].busy
                     && may_start
-                    && bus.rx[p].idle()
+                    && lines[p].idle
                     && !sending.iter().any(Line::started)
                 {
                     // A due status slice can take one turn even during a long
@@ -648,7 +557,7 @@ pub(crate) async fn run(resources: BootResources) -> ! {
                     if let Some((req, kind)) = next {
                         sending[p].set(Attempt::new(
                             &req,
-                            INPUTS[p].pin,
+                            lines[p].available,
                             t,
                             Mode::Normal,
                             errors,
@@ -662,39 +571,6 @@ pub(crate) async fn run(resources: BootResources) -> ! {
                             cache.status_probe_cancelled(p);
                         }
                     }
-                }
-            }
-            // A queued send is still a receiver until it actually drives SOF.
-            // Never acknowledge our own transmission. Raw RX ACK is opt-in.
-            let ack_slot = if listening
-                && (if raw {
-                    ack_mask & (1 << p) != 0
-                } else {
-                    !bus.rx[p].early_start()
-                }) {
-                bus.rx[p].ack_slot()
-            } else {
-                None
-            };
-            let response_at = if response[p].busy() || ack_slot.is_some() {
-                read(counter)
-            } else {
-                t
-            };
-            if let Some(high) = response[p].poll(response_at, ack_slot) {
-                if let Some(waiting) = sending[p].attempt_mut() {
-                    waiting.respond(high);
-                } else if high {
-                    response_pin[p] =
-                        LineDriver::claim(p as u8, INPUTS[p].pin, errors, time.millis);
-                    if let Some(pin) = response_pin[p].as_mut() {
-                        pin.drive(true);
-                    }
-                } else {
-                    response_pin[p] = None;
-                }
-                if high && !raw && (!sending[p].empty() || response_pin[p].is_some()) {
-                    bus.rx[p].verify_response_drive();
                 }
             }
             // Pace background traffic without blocking other foreground sends.
@@ -715,7 +591,7 @@ pub(crate) async fn run(resources: BootResources) -> ! {
                     may_start &= cache.warm_quiet(p, time.millis);
                 }
             }
-            if !response[p].busy()
+            if !lines[p].busy
                 && sending[p].queued()
                 && sending[p].start(p, may_start, time.millis, |body| {
                     if read_mask & (1 << p) != 0 && !matches!(owner[p], NormalTx::HostOperation) {
@@ -770,9 +646,6 @@ pub(crate) async fn run(resources: BootResources) -> ! {
                 }
                 sending[p].set(None);
                 if !raw {
-                    if let Some(at) = completion.fault_at {
-                        response[p].recover(&mut bus.rx[p], at);
-                    }
                     inventory.line(p).sent(result);
                     match core::mem::replace(&mut owner[p], NormalTx::Idle) {
                         NormalTx::Setting => inventory.command_sent(p, result),
@@ -825,8 +698,8 @@ pub(crate) async fn run(resources: BootResources) -> ! {
             && !reboot
             && cache.routes_pending()
             && !sending.iter().any(Line::started)
-            && !response.iter().any(LinkResponse::busy)
-            && bus.rx.iter().all(|line| line.idle())
+            && !lines.iter().any(LineState::busy)
+            && lines.iter().all(|line| line.idle)
         {
             cache.reconcile_next();
         }
@@ -919,13 +792,19 @@ pub(crate) async fn run(resources: BootResources) -> ! {
                                 let body = raw::send_body(packet.data);
                                 if !raw_extensions && *port == raw::ALL_PORTS {
                                     if sending.iter().all(Line::empty)
-                                        && !response.iter().any(LinkResponse::busy)
+                                        && !lines.iter().any(LineState::busy)
                                     {
                                         // Stage the whole broadcast before any sender can start.
                                         for (p, slot) in sending.iter_mut().enumerate() {
-                                            response_pin[p] = None;
                                             slot.set(
-                                                raw_attempt(p, body, errors, time.millis).ok(),
+                                                raw_attempt(
+                                                    p,
+                                                    body,
+                                                    lines[p].available,
+                                                    errors,
+                                                    time.millis,
+                                                )
+                                                .ok(),
                                             );
                                             if slot.empty() {
                                                 for line in &mut sending {
@@ -952,11 +831,16 @@ pub(crate) async fn run(resources: BootResources) -> ! {
                                         );
                                     }
                                 } else if sending[p].empty() {
-                                    let attempt = if response[p].busy() {
+                                    let attempt = if lines[p].busy {
                                         Err(raw::rejected::LINK_RESPONSE_ACTIVE)
                                     } else {
-                                        response_pin[p] = None;
-                                        raw_attempt(p, body, errors, time.millis)
+                                        raw_attempt(
+                                            p,
+                                            body,
+                                            lines[p].available,
+                                            errors,
+                                            time.millis,
+                                        )
                                     };
                                     occupied[p] = raw_extensions;
                                     match attempt {
@@ -978,7 +862,7 @@ pub(crate) async fn run(resources: BootResources) -> ! {
                                 && call.service == service::UPDATE
                             {
                                 for (p, line) in sending.iter_mut().enumerate() {
-                                    if !response[p].busy()
+                                    if !lines[p].busy
                                         && matches!(
                                             owner[p],
                                             NormalTx::Probe(_)
@@ -1010,7 +894,7 @@ pub(crate) async fn run(resources: BootResources) -> ! {
                                 })
                                 || occupied.contains(&true)
                                 || sending.iter().any(|line| !line.empty())
-                                || response.iter().any(LinkResponse::busy);
+                                || lines.iter().any(LineState::busy);
                             let reply = match (call.method, call.service, call.body) {
                                 (method::TRAFFIC_COUNTS, service::REQUEST, _) => {
                                     cache.store.traffic.read(&call)
@@ -1025,7 +909,14 @@ pub(crate) async fn run(resources: BootResources) -> ! {
                                     call.error(BridgeError::InvalidRequest)
                                 }
                                 (method::SET_BRIDGE_MODE, service::UPDATE, body) => {
-                                    match mode.select(body, busy) {
+                                    let selected = critical_section::with(|cs| {
+                                        let reset = mode
+                                            .select(body, busy || matches::transition_busy(cs))?;
+                                        // A newly attached Raw host is passive until it opts in.
+                                        matches::configure(cs, mode.raw(), 0);
+                                        Ok(reset)
+                                    });
+                                    match selected {
                                         Err(error) => call.error(error),
                                         Ok(reset) => {
                                             if reset {
@@ -1035,9 +926,6 @@ pub(crate) async fn run(resources: BootResources) -> ! {
                                                 last_service = None;
                                                 panel.reset_sequence();
                                             }
-                                            // A newly attached Raw host is passive until it opts in.
-                                            ack_mask = 0;
-                                            response_pin = core::array::from_fn(|_| None);
                                             call.ok(call.body)
                                         }
                                     }
@@ -1170,20 +1058,19 @@ pub(crate) async fn run(resources: BootResources) -> ! {
                                     method::LINK_ACK_MASK,
                                     service::UPDATE,
                                     [mask @ 0..=ALL_PORTS_MASK],
-                                ) if raw && !busy => {
-                                    for (p, pin) in response_pin.iter_mut().enumerate() {
-                                        if mask & (1 << p) == 0 {
-                                            *pin = None;
-                                        }
+                                ) if raw && !busy => critical_section::with(|cs| {
+                                    if matches::transition_busy(cs) {
+                                        call.error(BridgeError::Busy)
+                                    } else {
+                                        matches::configure(cs, true, *mask);
+                                        call.ok(&[*mask])
                                     }
-                                    ack_mask = *mask;
-                                    call.ok(&[*mask])
-                                }
+                                }),
                                 (method::LINK_ACK_MASK, service::UPDATE, [_]) if busy => {
                                     call.error(BridgeError::Busy)
                                 }
                                 (method::CAPTURE_COUNTERS, service::REQUEST, []) => {
-                                    let counts = bus.rx.each_ref().map(|r| r.stats.edges);
+                                    let counts = matches::counts();
                                     let stamps = INPUTS.map(CaptureInput::timestamp);
                                     call.ok(&diagnostics::capture(now, counts, stamps))
                                 }
@@ -1195,7 +1082,24 @@ pub(crate) async fn run(resources: BootResources) -> ! {
                                     _,
                                 ) => call.error(BridgeError::InvalidRequest),
                                 _ => {
-                                    if let Some(reply) = call.management(raw, busy) {
+                                    let management = if call.method == method::ENTER_FIRMWARE_UPDATE
+                                    {
+                                        critical_section::with(|cs| {
+                                            let reply = call.management(
+                                                raw,
+                                                busy || matches::transition_busy(cs),
+                                            );
+                                            if reply.as_ref().is_some_and(|r| {
+                                                r.after_drain == AfterDrain::EnterRom
+                                            }) {
+                                                matches::configure(cs, true, 0);
+                                            }
+                                            reply
+                                        })
+                                    } else {
+                                        call.management(raw, busy)
+                                    };
+                                    if let Some(reply) = management {
                                         reply
                                     } else if raw {
                                         call.error(BridgeError::WrongMode)
@@ -1320,7 +1224,6 @@ pub(crate) async fn run(resources: BootResources) -> ! {
                 decoder.set_header(header);
             }
             Some(Kind::Reboot) => {
-                drop(response_pin);
                 drop(bus);
                 panel.stop();
                 super::super::enter_isp();

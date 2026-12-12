@@ -1,13 +1,16 @@
-//! Each CAPn input has its own MRn on the same free-running timer.
-//! Only the foreground admits a frame. From SOF through release the
-//! interrupt executor owns the sender, including arbitration and echo.
+//! Each CAPn input shares its timer's MRn between reception, responses
+//! and active transmission. Only the foreground can admit a new sender.
 use super::{CaptureInput, IR, MCR, TC, read, timer, write};
-use crate::board::transmit::Attempt;
-use core::cell::Cell;
-use critical_section::Mutex;
+use crate::board::transmit::{Attempt, LineDriver};
+use core::{cell::Cell, mem::MaybeUninit};
+use critical_section::{CriticalSection, Mutex};
 use tekmar_tn4_firmware::{
-    diagnostics::timing::TransmitTiming,
-    tn4::{PORT_COUNT, tx::Outcome},
+    diagnostics::{errors::ErrorBook, timing::TransmitTiming},
+    tn4::{
+        PORT_COUNT,
+        link::{Inbox, Link, Listen},
+        tx::Outcome,
+    },
 };
 
 type Slot = &'static mut Option<Attempt>;
@@ -18,17 +21,27 @@ struct Flight {
     start_ms: u32,
 }
 
-struct Channel {
-    flight: Cell<Option<Flight>>,
-    timing: Cell<TransmitTiming>,
+pub(super) struct Channel {
+    link: Link,
+    listen: Listen,
+    pin: Option<LineDriver>,
+    flight: Option<Flight>,
+    timing: TransmitTiming,
+    inbox: &'static mut Inbox,
 }
 
-static CHANNELS: [Mutex<Channel>; PORT_COUNT] = [const {
-    Mutex::new(Channel {
-        flight: Cell::new(None),
-        timing: Cell::new(TransmitTiming::EMPTY),
-    })
-}; PORT_COUNT];
+type Shared = Mutex<Cell<Option<&'static mut Channel>>>;
+static CHANNELS: [Shared; PORT_COUNT] = [const { Mutex::new(Cell::new(None)) }; PORT_COUNT];
+
+// Borrow the unique channel only with IRQs masked. No second owner can
+// touch the line or replace a frame while it is being collected.
+fn access<R>(port: usize, cs: CriticalSection<'_>, f: impl FnOnce(&mut Channel) -> R) -> Option<R> {
+    let cell = CHANNELS.get(port)?.borrow(cs);
+    let channel = cell.take()?;
+    let result = f(channel);
+    cell.set(Some(channel));
+    Some(result)
+}
 
 impl CaptureInput {
     fn match_flag(self) -> u32 {
@@ -44,6 +57,26 @@ impl CaptureInput {
         write(address, due);
     }
 
+    fn arm(self, due: u32, cs: CriticalSection<'_>) {
+        let t = self.timer.base();
+        self.compare(due);
+        let control = read(t + MCR);
+        if control & self.match_enable() == 0 {
+            write(t + MCR, control | self.match_enable());
+        }
+        // MRn signals equality only. If we missed it during programming,
+        // wake the same task to recheck the original slot after IRQ return.
+        if read(t + TC).wrapping_sub(due) as i32 >= 0 && read(t + IR) & self.match_flag() == 0 {
+            let cell = DUE.borrow(cs);
+            let mut next = cell.get();
+            next[self.timer as usize] |= self.match_flag();
+            cell.set(next);
+            if let Some(task) = super::LINE_TASK.borrow(cs).get() {
+                embassy_executor::raw::wake_task(task);
+            }
+        }
+    }
+
     fn disarm(self) {
         let t = self.timer.base();
         write(t + MCR, read(t + MCR) & !self.match_enable());
@@ -51,8 +84,60 @@ impl CaptureInput {
     }
 }
 
-// Transfer the unique slot reference, not a second copy of the packet.
-// The IRQ leaves a finished attempt intact for ordered foreground reporting.
+pub(super) fn install(
+    storage: &'static mut [MaybeUninit<Channel>; PORT_COUNT],
+    received: &'static mut [Inbox; PORT_COUNT],
+    initial: u32,
+    errors: &mut ErrorBook,
+) -> [LineState; PORT_COUNT] {
+    let mut states = [LineState::default(); PORT_COUNT];
+    for (p, (slot, inbox)) in storage.iter_mut().zip(received).enumerate() {
+        let input = super::INPUTS[p];
+        let pin = LineDriver::claim(p as u8, input.pin, errors, 0);
+        states[p].available = pin.is_some();
+        let channel = slot.write(Channel {
+            link: Link::new(initial & (1 << input.pin) != 0),
+            listen: Listen::Normal,
+            pin,
+            flight: None,
+            timing: TransmitTiming::EMPTY,
+            inbox,
+        });
+        if let Some(due) = channel.link.deadline(channel.listen) {
+            critical_section::with(|cs| input.arm(due, cs));
+        }
+        critical_section::with(|cs| CHANNELS[p].borrow(cs).set(Some(channel)));
+    }
+    states
+}
+
+pub(super) fn stop() {
+    critical_section::with(|cs| {
+        for slot in &CHANNELS {
+            if let Some(channel) = slot.borrow(cs).take() {
+                channel.pin = None;
+            }
+        }
+    });
+}
+
+#[derive(Clone, Copy, Default)]
+pub(super) struct LineState {
+    pub available: bool,
+    pub idle: bool,
+    pub stuck: bool,
+    pub recovering: bool,
+    pub busy: bool,
+}
+
+impl LineState {
+    pub fn busy(&self) -> bool {
+        self.busy
+    }
+}
+
+// A queued attempt remains in the foreground. At SOF only its unique
+// slot reference moves, not another copy of the packet.
 pub(super) struct Line {
     local: Option<Slot>,
 }
@@ -67,19 +152,14 @@ impl Line {
     }
 
     pub fn queued(&self) -> bool {
-        self.attempt().is_some_and(|a| !a.started())
+        self.local
+            .as_deref()
+            .and_then(Option::as_ref)
+            .is_some_and(|a| !a.started())
     }
 
     pub fn started(&self) -> bool {
-        self.local.is_none() || self.attempt().is_some_and(Attempt::started)
-    }
-
-    pub fn owns_received_frame(&self) -> bool {
-        self.local.is_none() || self.attempt().is_some_and(Attempt::owns_received_frame)
-    }
-
-    pub fn attempt(&self) -> Option<&Attempt> {
-        self.local.as_deref()?.as_ref()
+        !self.empty() && !self.queued()
     }
 
     pub fn attempt_mut(&mut self) -> Option<&mut Attempt> {
@@ -92,14 +172,14 @@ impl Line {
         }
     }
 
-    pub fn collect(&mut self, port: usize) {
-        if self.local.is_some() {
-            return;
-        }
-        if let Some(channel) = CHANNELS.get(port) {
-            critical_section::with(|cs| {
-                let cell = &channel.borrow(cs).flight;
-                if let Some(active) = cell.take() {
+    pub fn collect(&mut self, port: usize, state: &mut LineState) -> Option<Inbox> {
+        critical_section::with(|cs| {
+            access(port, cs, |c| {
+                state.idle = c.link.rx.idle();
+                state.stuck = c.link.rx.stuck_dominant();
+                state.recovering = c.link.rx.recovering();
+                state.busy = c.link.responding(c.listen);
+                if let Some(active) = c.flight.take() {
                     if active
                         .slot
                         .as_ref()
@@ -107,11 +187,15 @@ impl Line {
                     {
                         self.local = Some(active.slot);
                     } else {
-                        cell.set(Some(active));
+                        c.flight = Some(active);
                     }
                 }
-            });
-        }
+                c.inbox
+                    .pending()
+                    .then(|| core::mem::replace(c.inbox, Inbox::EMPTY))
+            })
+            .flatten()
+        })
     }
 
     pub fn start(
@@ -121,104 +205,172 @@ impl Line {
         ms: u32,
         notify: impl FnOnce(&[u8]),
     ) -> bool {
-        let Some(channel) = CHANNELS.get(port) else {
-            return false;
-        };
-        let Some(&input) = super::INPUTS.get(port) else {
+        let Some(input) = super::INPUTS.get(port) else {
             return false;
         };
         critical_section::with(|cs| {
-            let Some(attempt) = self.attempt_mut() else {
-                return false;
-            };
-            let t = input.timer.base();
-            let now = read(t + TC);
-            attempt.poll(now, may_start);
-            let Some(due) = attempt.deadline() else {
-                return false;
-            };
-            notify(attempt.body());
-            let Some(slot) = self.local.take() else {
-                return false;
-            };
-            let line = channel.borrow(cs);
-            let mut timing = line.timing.get();
-            timing.start(now);
-            line.timing.set(timing);
-            line.flight.set(Some(Flight {
-                slot,
-                start_us: now,
-                start_ms: ms,
-            }));
-            write(t + IR, input.match_flag());
-            input.compare(due);
-            write(t + MCR, read(t + MCR) | input.match_enable());
-            // A match is equality-triggered. Never wait for a counter wrap
-            // if the first deadline elapsed while the channel was armed.
-            if read(t + TC).wrapping_sub(due) as i32 >= 0 {
-                line.service(input);
-            }
-            true
+            access(port, cs, |c| {
+                let (Some(attempt), Some(pin)) = (self.attempt_mut(), &mut c.pin) else {
+                    return false;
+                };
+                if c.link.responding(c.listen) || c.inbox.pending() {
+                    return false;
+                }
+                let t = input.timer.base();
+                let now = read(t + TC);
+                attempt.poll(
+                    now,
+                    may_start && (c.listen != Listen::Normal || c.link.rx.idle()),
+                    pin,
+                );
+                let Some(due) = attempt.deadline() else {
+                    return false;
+                };
+                notify(attempt.body());
+                let Some(slot) = self.local.take() else {
+                    return false;
+                };
+                c.timing.start(now);
+                c.flight = Some(Flight {
+                    slot,
+                    start_us: now,
+                    start_ms: ms,
+                });
+                write(t + IR, input.match_flag());
+                input.arm(due, cs);
+                true
+            })
+            .unwrap_or(false)
         })
     }
 }
 
 impl Channel {
+    fn tx_deadline(&self) -> Option<u32> {
+        self.flight.as_ref()?.slot.as_ref()?.deadline()
+    }
+
     #[inline(never)]
-    fn measure(&self, active: &Flight, at: u32, missed: Option<u32>) {
-        let mut timing = self.timing.get();
-        let ms = if missed.is_some() {
+    fn transmit(&mut self, at: u32, due: u32) {
+        let (Some(active), Some(pin)) = (self.flight.as_mut(), self.pin.as_mut()) else {
+            return;
+        };
+        let Some(attempt) = active.slot.as_mut() else {
+            return;
+        };
+        attempt.poll(at, false, pin);
+        let done = attempt.completion();
+        let missed = done.is_some_and(|c| c.outcome == Outcome::Late);
+        let ms = if missed {
             active
                 .start_ms
                 .wrapping_add(at.wrapping_sub(active.start_us) / 1000)
         } else {
             0
         };
-        timing.service(at, missed, ms);
-        self.timing.set(timing);
+        self.timing.service(at, missed.then_some(due), ms);
+        if let Some(fault) = done.and_then(|c| c.fault_at) {
+            self.link.recover(fault);
+        }
     }
 
-    fn service(&self, input: CaptureInput) {
-        let t = input.timer.base();
-        write(t + IR, input.match_flag());
-        let Some(active) = self.flight.take() else {
-            input.disarm();
-            return;
-        };
-        if let Some(attempt) = active.slot.as_mut()
-            && let Some(due) = attempt.deadline()
+    #[inline(never)]
+    fn receive(&mut self, now: u32, edge: Option<(u32, bool)>, local: bool) {
+        self.link.sample(now, edge, local, self.listen, self.inbox);
+    }
+
+    fn respond(&mut self, now: u32) {
+        if let Some(high) = self.link.response(now, self.listen)
+            && let Some(pin) = self.pin.as_mut()
         {
-            let at = read(t + TC);
-            attempt.poll(at, false);
-            let missed = attempt
-                .completion()
-                .is_some_and(|c| c.outcome == Outcome::Late);
-            if let Some(next) = attempt.deadline() {
-                // Sender advances from the scheduled time, never from ISR entry.
-                input.compare(next);
+            if high {
+                pin.drive(true);
+                if self.listen == Listen::Normal {
+                    self.link.rx.verify_response_drive();
+                }
             } else {
-                input.disarm();
+                pin.release();
             }
-            self.measure(&active, at, missed.then_some(due));
+        }
+    }
+
+    #[inline(never)]
+    fn service(&mut self, input: &CaptureInput, flags: u32, cs: CriticalSection<'_>) {
+        let t = input.timer.base();
+        let edge = input.capture(flags);
+        let tx = self.tx_deadline();
+        if flags & input.match_flag() != 0 {
+            write(t + IR, input.match_flag());
+        } else if tx.is_some()
+            && let Some((at, _)) = edge
+        {
+            // Echo transitions must not move the active sender's clock.
+            self.receive(at, edge, true);
+            return;
+        }
+        let now = read(t + TC);
+        self.receive(now, edge, tx.is_some());
+        if let Some(due) = tx
+            && now.wrapping_sub(due) as i32 >= 0
+        {
+            self.transmit(now, due);
+        }
+        // During a send the same half-bit ticks also decode our echo.
+        // A Normal TX fault hands the next slot directly to recovery.
+        if let Some(due) = self.tx_deadline() {
+            // An active sender stops before reaching half its next interval.
+            input.compare(due);
+            return;
+        }
+        self.respond(now);
+        if let Some(due) = self.link.deadline(self.listen) {
+            input.arm(due, cs);
         } else {
             input.disarm();
         }
-        self.flight.set(Some(active));
     }
 }
 
-pub(super) fn dispatch(pending: [u32; 2], cs: critical_section::CriticalSection<'_>) {
-    for (input, channel) in super::INPUTS.iter().zip(&CHANNELS) {
-        if pending[input.timer as usize] & input.match_flag() != 0 {
-            channel.borrow(cs).service(*input);
+static DUE: Mutex<Cell<[u32; 2]>> = Mutex::new(Cell::new([0; 2]));
+
+pub(super) fn dispatch(pending: [u32; 2], cs: CriticalSection<'_>) {
+    let due = DUE.borrow(cs).take();
+    for (p, input) in super::INPUTS.iter().enumerate() {
+        let i = input.timer as usize;
+        let flags = pending[i] | due[i];
+        if flags & (input.match_flag() | input.capture_flag()) != 0 {
+            access(p, cs, |channel| channel.service(input, flags, cs));
         }
     }
 }
 
 pub(super) fn timing(port: u8) -> TransmitTiming {
-    CHANNELS
-        .get(usize::from(port))
-        .map_or(TransmitTiming::EMPTY, |channel| {
-            critical_section::with(|cs| channel.borrow(cs).timing.get())
-        })
+    critical_section::with(|cs| access(usize::from(port), cs, |c| c.timing))
+        .unwrap_or(TransmitTiming::EMPTY)
+}
+
+pub(super) fn counts() -> [u32; PORT_COUNT] {
+    critical_section::with(|cs| {
+        core::array::from_fn(|p| access(p, cs, |c| c.link.rx.stats.edges).unwrap_or_default())
+    })
+}
+
+pub(super) fn transition_busy(cs: CriticalSection<'_>) -> bool {
+    (0..PORT_COUNT).any(|p| {
+        access(p, cs, |c| c.link.responding(c.listen) || c.inbox.pending()).unwrap_or(true)
+    })
+}
+
+pub(super) fn configure(cs: CriticalSection<'_>, raw: bool, ack_mask: u8) {
+    for p in 0..PORT_COUNT {
+        access(p, cs, |c| {
+            c.listen = if !raw {
+                Listen::Normal
+            } else if ack_mask & (1 << p) != 0 {
+                Listen::AckOnly
+            } else {
+                Listen::Passive
+            };
+        });
+    }
 }

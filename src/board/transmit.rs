@@ -12,7 +12,6 @@ const TX_PINS: &[usize] = BOARD.tx_pins();
 
 pub(super) struct Attempt {
     sender: Sender,
-    pin: LineDriver,
     completion: Option<Completion>,
 }
 
@@ -57,14 +56,14 @@ impl LineDriver {
     pub(super) fn drive(&mut self, high: bool) {
         write(if high { SET } else { CLR }, self.tx);
         if !self.enabled {
-            critical_section::with(|_| write(FIO, read(FIO) | self.tx));
+            write(FIO, read(FIO) | self.tx);
             self.enabled = true;
         }
     }
-    fn release(&mut self) {
+    pub(super) fn release(&mut self) {
         if self.enabled {
             write(CLR, self.tx);
-            critical_section::with(|_| write(FIO, read(FIO) & !self.tx));
+            write(FIO, read(FIO) & !self.tx);
             self.enabled = false;
         }
     }
@@ -89,13 +88,6 @@ impl Attempt {
         self.sender.started()
     }
 
-    pub(super) fn owns_received_frame(&self) -> bool {
-        self.deadline().is_some()
-            || self
-                .completion
-                .is_some_and(|tx| matches!(tx.outcome, Outcome::Ack | Outcome::NoAck))
-    }
-
     pub(super) fn deadline(&self) -> Option<u32> {
         self.sender.deadline()
     }
@@ -104,26 +96,20 @@ impl Attempt {
         self.completion
     }
 
-    pub(super) fn respond(&mut self, dominant: bool) {
-        debug_assert!(!self.started());
-        if dominant {
-            self.pin.drive(true);
-        } else {
-            self.pin.release();
-        }
-    }
-
     #[inline(never)]
     pub(super) fn new(
         request: &Request,
-        rx_pin: u32,
+        available: bool,
         now: u32,
         mode: Mode,
         errors: &mut ErrorBook,
         ms: u32,
     ) -> Option<Self> {
+        if !available {
+            errors.line(usize::from(request.port), LineError::PinUnavailable, ms);
+            return None;
+        }
         Some(Self {
-            pin: LineDriver::claim(request.port, rx_pin, errors, ms)?,
             sender: Sender::new(request, now, mode),
             completion: None,
         })
@@ -135,13 +121,13 @@ impl Attempt {
         self.completion = None;
     }
 
-    pub(super) fn poll(&mut self, now: u32, may_start: bool) {
+    pub(super) fn poll(&mut self, now: u32, may_start: bool, pin: &mut LineDriver) {
         if self.completion.is_some() || (!may_start && self.sender.hold_if_waiting(now)) {
             return;
         }
-        let (outcome, fault_at) = match self.sender.poll(now, read(PIN) & self.pin.rx != 0) {
+        let (outcome, fault_at) = match self.sender.poll(now, read(PIN) & pin.rx != 0) {
             Action::Drive(high) => {
-                self.pin.drive(high);
+                pin.drive(high);
                 return;
             }
             Action::Finish(outcome) => (outcome, None),
@@ -149,7 +135,7 @@ impl Attempt {
             Action::None => return,
         };
         // Release immediately; trace ordering must not hold the physical pin.
-        self.pin.release();
+        pin.release();
         self.completion = Some(Completion {
             outcome,
             fault_at,

@@ -47,8 +47,9 @@ SECTIONS {
     } > AUX
     /* ARM7 has a banked IRQ stack pointer. IRQ handlers never nest. */
     __irq_stack_top = ORIGIN(RAM) + LENGTH(RAM);
-    __stack_top = __irq_stack_top - 384;
+    /* Keep 3456 bytes for both stacks; the IRQ now also verifies frames. */
+    __stack_top = __irq_stack_top - 512;
     ASSERT(SIZEOF(.vectors) == 64, "bad ARM7 vector table")
-    ASSERT(__main_end + 3072 <= __stack_top, "not enough foreground stack")
+    ASSERT(__main_end + 2944 <= __stack_top, "not enough foreground stack")
     /DISCARD/ : { *(.ARM.extab*) *(.eh_frame*) }
 }

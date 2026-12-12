@@ -118,8 +118,8 @@ class Interrupts:
         cpu.reg_write(UC_ARM_REG_LR, pc + 4)
         cpu.reg_write(UC_ARM_REG_PC, 0x18)
 
-    def check(self, cpu, *, stopped, all_timers):
-        assert self.repend and self.soft_entries == 2
+    def check(self, cpu, *, stopped, all_timers, rescheduled=False):
+        assert self.repend and self.soft_entries == 2 + int(rescheduled), self.soft_entries
         if all_timers:
             assert self.sources == TIMERS | SOFT
         if stopped:
