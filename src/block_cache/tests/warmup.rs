@@ -37,8 +37,8 @@ fn incomplete_wire_attempts_back_off_and_an_ack_does_not_identify_a_peer() {
                 65_100,
                 false,
             );
-            for t in (66_100..72_000).step_by(4) {
-                assert!(offer(c, 0, t).is_none());
+            for step in 0..=2 * SLOTS {
+                assert!(offer(c, 0, 66_100 + 4 * step as u32).is_none());
             }
             assert!(!c.warm_due(0, 9_000_000));
         });

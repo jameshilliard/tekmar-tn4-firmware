@@ -163,6 +163,9 @@ def run(path, ram, fast=False, *, board, normal_reads=False, client_script=None,
     boot_reporting_check = None
     pins = 0
     clock = 0
+    # Warmup asserts the initial walk before independent timed verification.
+    # The other scenarios cross the microsecond counter rollover at startup.
+    counter_start = 0 if warmup else 0xFFFF0000
     uptime_offset = 0
     jump_at = None
     discovery_end = None
@@ -697,7 +700,7 @@ def run(path, ram, fast=False, *, board, normal_reads=False, client_script=None,
                     incoming.append(burst.popleft())
                     next_byte += 53 if fast else 1042  # 8N1 character time in us.
                 cpu.mem_write(
-                    0xE0014008, struct.pack("<I", (0xFFFF0000 + clock + uptime_offset) & 0xFFFFFFFF)
+                    0xE0014008, struct.pack("<I", (counter_start + clock + uptime_offset) & 0xFFFFFFFF)
                 )
                 if phase in ("client", "outdoor-request"):
                     start_client_replies()
@@ -981,8 +984,8 @@ def run(path, ram, fast=False, *, board, normal_reads=False, client_script=None,
                     extension(0x17)
                 elif phase == "cache-stats":
                     tag, capacity, used, generation, _, finds, history, pool, size, groups, on = struct.unpack("<BHH3IBHHBB", body)
-                    assert tag == 0 and 0 < used <= capacity == 512 and generation and history and on == 1 and not finds
-                    assert 0 < size <= pool < 19428 and not groups
+                    assert tag == 0 and 0 < used <= capacity == 1024 and generation and history and on == 1 and not finds
+                    assert 0 < size <= pool < 15580 and not groups
                     phase = "cache-unsubscribe"
                     extension(0x17, b"\0", True)
                 else:

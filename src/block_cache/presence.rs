@@ -10,6 +10,8 @@ const RETURN_SECONDS: u32 = crate::inventory::DEVICE_TTL_SECONDS;
 pub(super) const RETENTION_SECONDS: u32 = 24 * 60 * 60;
 const NEEDS_ID: u8 = 1;
 const RETRY_ID: u8 = 2;
+const INCOMPLETE: u8 = 4;
+const REPAIR_IO: u8 = 8;
 const PROBE_WAIT_MS: u32 = crate::normal_read::WINDOW_MS;
 const RECHECK_MS: u32 = 60_000;
 
@@ -60,6 +62,7 @@ pub(super) struct Directory {
     now: u32,
     verify: [Probe; PORT_COUNT],
     pressure: bool,
+    refill: u8,
 }
 
 impl Directory {
@@ -90,8 +93,10 @@ impl Directory {
         now: 0,
         verify: [Probe::Idle; PORT_COUNT],
         pressure: false,
+        refill: 0,
     };
 
+    #[inline(never)]
     fn index(&self, path: Endpoint) -> Option<usize> {
         self.paths
             .get(..usize::from(self.used))?
@@ -141,6 +146,7 @@ impl Directory {
                 return;
             }
             if let Some(i) = self.index(home).filter(|&i| i < CAPACITY) {
+                self.flags[i] |= self.flags[j] & (INCOMPLETE | REPAIR_IO);
                 if self.now.wrapping_sub(self.last[j]) < self.now.wrapping_sub(self.last[i]) {
                     self.last[i] = self.last[j];
                 }
@@ -182,6 +188,45 @@ impl Directory {
 
     pub(super) fn need_space(&mut self) {
         self.pressure = true;
+    }
+    pub(super) fn incomplete(&mut self, path: Endpoint) {
+        if let Some(i) = self.index(path)
+            && let Some(flags) = self.flags.get_mut(i)
+        {
+            *flags |= INCOMPLETE;
+        }
+    }
+    pub(super) fn mark_io(&mut self, path: Endpoint) {
+        if let Some(i) = self.index(path)
+            && let Some(f) = self.flags.get_mut(i)
+        {
+            *f |= REPAIR_IO;
+        }
+    }
+    pub(super) fn take_io(&mut self, path: Endpoint) -> bool {
+        let Some(f) = self.index(path).and_then(|i| self.flags.get_mut(i)) else {
+            return false;
+        };
+        let needed = *f & REPAIR_IO != 0;
+        *f &= !REPAIR_IO;
+        needed
+    }
+    // Revisit one owner per maintenance tick, not one timer per evicted row.
+    fn refill_peer(&mut self) -> Option<Endpoint> {
+        if self.used == 0 {
+            return None;
+        }
+        if self.refill >= self.used {
+            self.refill = 0;
+        }
+        let i = usize::from(self.refill);
+        self.refill += 1;
+        let p = *self.paths.get(i)?;
+        if self.flags.get(i)? & INCOMPLETE == 0 || !self.recently_heard(p) {
+            return None;
+        }
+        *self.flags.get_mut(i)? &= !INCOMPLETE;
+        Some(p)
     }
     pub(super) fn gap(&mut self, routes: &Routes, port: usize, ms: u32) {
         for probe in &mut self.verify {
@@ -370,6 +415,18 @@ impl Cache<'_> {
     pub(super) fn check_presence(&mut self, ms: u32) {
         if let Some(old) = self.state.presence.tick(ms) {
             self.evict_peer(old);
+        }
+        if self.refill_ready()
+            && let Some(p) = self.state.presence.refill_peer()
+        {
+            if let Some(i) = self.entry(super::Key::identity(p)) {
+                self.schedule_identity(i, p);
+            } else if let Some(i) = self.state.presence.index(p)
+                && let Some(f) = self.state.presence.flags.get_mut(i)
+            {
+                *f |= NEEDS_ID;
+                self.state.presence.probes |= 1 << p.port();
+            }
         }
     }
 

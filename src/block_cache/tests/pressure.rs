@@ -26,11 +26,19 @@ fn a_full_arena_admits_every_inventory_address_and_preserves_live_counters() {
     check(|c| {
         fill(c);
         assert_eq!(c.store.pool().free(), 0);
-        let before = (c.state.used, c.store.pool().len(), c.state.generation);
+        let before = (
+            c.state.used,
+            c.store.pool().len(),
+            c.state.changes.generation,
+        );
         assert!(c.make_room(usize::MAX, None).is_none());
         assert_eq!(
             before,
-            (c.state.used, c.store.pool().len(), c.state.generation)
+            (
+                c.state.used,
+                c.store.pool().len(),
+                c.state.changes.generation
+            )
         );
         for p in 0..PORT_COUNT {
             for n in 1..=crate::inventory::NODES {
@@ -61,7 +69,7 @@ fn a_full_arena_admits_every_inventory_address_and_preserves_live_counters() {
             }
         }
         assert_eq!(c.state.missed, 0);
-        assert!(c.state.reset_notice);
+        assert!(c.state.changes.generation > before.2);
         let before = c.store.pool().free();
         c.store
             .inventory
@@ -129,4 +137,105 @@ fn a_counter_only_arena_recycles_routes_for_rx_tx_and_then_a_peer() {
         assert!(c.store.pool().device(0, 0).is_some());
         assert!(c.store.pool().len() < ROUTES);
     });
+}
+
+#[test]
+fn pressure_prefers_suspect_blocks_then_optional_samples_before_active_faults() {
+    check(|c| {
+        let ep = Endpoint::at(0, 1, 1);
+        c.observe_status(ep, message::NETWORK_ERROR, &[12, 9], 1);
+        c.observe_status(ep, 0x17e, &[9, 1, 2, 2, 0], 1);
+        fill(c);
+        let target = (0..SLOTS)
+            .find(|&i| c.store.value_len(i) == MAX_DATA)
+            .unwrap();
+        let victim = c.store.keys[target];
+        c.store.trust(target, false);
+        c.state.changes.subscribe(true);
+        c.make_room(1, None).unwrap();
+        assert!(c.entry(victim).is_none());
+        assert_eq!(c.block_report().unwrap().payload()[5], 4);
+        assert_eq!(super::status::rows(c).len(), 2);
+        c.make_room(MAX_DATA + 1, None).unwrap();
+        let remaining = super::status::rows(c);
+        assert_eq!(remaining.len(), 1);
+        assert_eq!(&remaining[0][14..], &[12, 9]);
+        c.make_room(MAX_DATA + 9, None).unwrap();
+        assert_eq!(super::status::rows(c), remaining);
+        assert_eq!(c.state.missed, 0);
+    })
+}
+
+#[test]
+fn freed_capacity_repairs_the_displaced_instance_and_reopens_the_owner_catalog() {
+    check(|c| {
+        let ep = Endpoint::at(0, 1, 2);
+        let identity = frame(message::BLOCK_REPORT, 2, &id(107201, 1234));
+        let i = c.observe(0, &identity, 180_000, false).unwrap();
+        let value = frame(message::BLOCK_REPORT, 2, &[0x44, 0, 3, 129, 42]);
+        let slot = c.observe(0, &value, 180_001, false).unwrap();
+        c.store.walk_flag(i, false);
+        c.store.trust(slot, false);
+        fill(c);
+        c.make_room(1, None).unwrap();
+        assert_eq!(
+            c.state.used as usize,
+            (0..SLOTS)
+                .filter(|&j| c.store.keys[j].route > TOMBSTONE)
+                .count()
+        );
+        assert!(!c.refill_ready());
+        c.check_presence(181_000);
+        assert!(!c.store.needs_walk(i));
+        c.forget(0, Some((1, 1)));
+        c.observe(0, &identity, 181_001, false);
+        assert!(c.refill_ready());
+        c.check_presence(182_000);
+        assert!(c.store.needs_walk(i));
+        assert_eq!(c.entry(Key::identity(ep)), Some(i));
+        let read = c.next_block_verify(0, 183_000).unwrap();
+        let tx = crate::tn4::tx::Sender::new(&read, 0, crate::tn4::tx::Mode::Normal);
+        assert_eq!(&tx.body()[4..], &[0x44, 0, 1, 2, 0, 0, 0, 129, 0, 0, 0]);
+        assert!(c.observe(0, &value, 183_001, false).is_some());
+        assert_eq!((c.state.used, c.state.missed), (2, 0));
+    })
+}
+
+#[test]
+fn sustained_slot_pressure_and_repeated_port_retirement_preserve_every_survivor() {
+    check(|c| {
+        for cycle in 0..4 {
+            for n in 0..SLOTS * 2 {
+                let port = n % PORT_COUNT;
+                let [a, b] = (0x1000 + n as u16).to_le_bytes();
+                let packet = frame(message::BLOCK_REPORT, 1, &[a, b, 3, cycle, n as u8]);
+                let slot = c.observe(port, &packet, 0, false).unwrap();
+                assert_eq!(&c.notify(slot).payload()[15..], &packet[4..]);
+            }
+            assert_eq!(usize::from(c.state.used), SLOTS);
+            for i in 0..255 {
+                let port = i % PORT_COUNT;
+                let mut channel = [cycle; 63];
+                channel[..3].copy_from_slice(&[1, 1, i as u8]);
+                let size = 13 + i % 37;
+                c.observe_status(Endpoint::at(port as u8, 1, 1), 0x1f5, &channel[..size], 2);
+            }
+            let all = super::status::rows(c);
+            assert_eq!(all.len(), 255);
+            let mut expected = all.clone();
+            for p in 0..PORT_COUNT {
+                c.forget(p as u8, None);
+                expected.retain(|r| r[9] != p as u8);
+                let current = super::status::rows(c);
+                assert!(
+                    current
+                        .iter()
+                        .map(|r| &r[4..])
+                        .eq(expected.iter().map(|r| &r[4..]))
+                );
+            }
+            assert_eq!(c.store.pool().free(), BYTES);
+            assert_eq!((c.state.used, c.state.missed), (0, 0));
+        }
+    })
 }

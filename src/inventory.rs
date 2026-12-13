@@ -322,9 +322,7 @@ impl Inventory {
                 if bus.job.active() {
                     bus.job.fail();
                 }
-                for i in 0..NODES {
-                    pool.remove_device(port, i);
-                }
+                pool.remove_devices(&mut |p, _, _| p == port);
                 bus.pending = 0;
                 bus.reads = reads::Reads::EMPTY;
             }
@@ -734,19 +732,17 @@ impl Inventory {
                 bus.reads.mode_changed(i);
             }
         });
-        for (p, port) in self.ports.iter_mut().enumerate() {
-            for i in 0..NODES {
-                if self
-                    .traffic
-                    .pool
-                    .device(p, i)
-                    .is_some_and(|d| !d.present(now))
-                {
-                    self.traffic.pool.remove_device(p, i);
-                    port.reads.forget(i);
-                    port.pending &= !(1 << i);
-                }
+        self.traffic.pool.remove_devices(&mut |p, i, d| {
+            if !d.present(now)
+                && let Some(port) = self.ports.get_mut(p)
+            {
+                port.reads.forget(i);
+                port.pending &= !(1 << i);
+                return true;
             }
+            false
+        });
+        for port in &mut self.ports {
             port.link.tick(now);
         }
         self.outdoor.tick(now, self.reporting, &mut self.broadcasts);

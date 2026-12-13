@@ -99,12 +99,14 @@ impl BootResources {
         use crate::reset_resource;
         static mut DECODERS: [MaybeUninit<Channel>; PORT_COUNT] =
             [const { MaybeUninit::uninit() }; PORT_COUNT];
-        #[unsafe(link_section = ".low_bss")]
+        #[unsafe(link_section = ".bss.cache_state")]
         static mut BLOCKS: [Key; SLOTS] = [Key::EMPTY; SLOTS];
+        #[unsafe(link_section = ".low_bss")]
         static mut VALUES: Values = Values::EMPTY;
         static mut ROUTES: Routes = Routes::EMPTY;
+        #[unsafe(link_section = ".low_bss")]
         static mut STATUS: StatusCache = StatusCache::new();
-        #[cfg_attr(not(feature = "485"), unsafe(link_section = ".bss.cache_state"))]
+        #[unsafe(link_section = ".low_bss")]
         static mut LAYOUT: Layout = Layout::EMPTY;
         #[unsafe(link_section = ".bss.cache_state")]
         static mut CACHE_STATE: State = State::EMPTY;
@@ -113,10 +115,8 @@ impl BootResources {
         static mut MOVES: heapless::Deque<AddressMove, MOVE_QUEUE_CAPACITY> =
             heapless::Deque::new();
         static mut ERRORS: ErrorBook = ErrorBook::EMPTY;
-        #[unsafe(link_section = ".bss.normal_reads")]
         static mut READS: [NormalOperation; PORT_COUNT] =
             [const { NormalOperation::EMPTY }; PORT_COUNT];
-        #[unsafe(link_section = ".low_bss")]
         static mut RECEIVED: [Inbox; PORT_COUNT] = [const { Inbox::EMPTY }; PORT_COUNT];
         #[unsafe(link_section = ".bss.uart_output")]
         static mut OUTPUT: Output = Output::EMPTY;
@@ -298,15 +298,7 @@ pub(crate) async fn run(resources: BootResources) -> ! {
                 }
                 if frame.flags & capture::EARLY_START == 0 {
                     let moved = cache.observe_inventory(p, body, seconds);
-                    let saved = cache.observe(p, body, time.millis, false);
-                    if let Some(i) = saved
-                        && cache.state.subscribed
-                        && !cache.state.reset_notice
-                        && (!out.can_report()
-                            || !out.enqueue(Kind::Control, tpck::TRPC, cache.notify(i).payload()))
-                    {
-                        cache.state.reset_notice = true;
-                    }
+                    cache.observe(p, body, time.millis, false);
                     if read_mask & (1 << p) != 0
                         && !reads[p].observe(p as u8, body, time.millis, |part| {
                             if !out.can_receive() {
@@ -1173,10 +1165,13 @@ pub(crate) async fn run(resources: BootResources) -> ! {
         {
             cache.presence_lost();
         }
-        if !raw && !reboot && cache.state.subscribed && cache.state.reset_notice && out.can_report()
+        if !raw
+            && !reboot
+            && out.can_report()
+            && let Some(reply) = cache.block_report()
+            && !out.enqueue(Kind::Control, tpck::TRPC, reply.payload())
         {
-            cache.state.reset_notice =
-                !out.enqueue(Kind::Control, tpck::TRPC, cache.reset_report().payload());
+            cache.block_lost();
         }
         #[cfg(feature = "485")]
         if !raw

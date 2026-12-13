@@ -220,6 +220,7 @@ impl Cache<'_> {
         let Some(&key) = self.store.keys.get(slot) else {
             return;
         };
+        self.invalidate_probe(key.endpoint());
         self.store.trust(slot, false);
         if key.node() != 0 {
             self.repair_missing(key, ms);

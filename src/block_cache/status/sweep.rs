@@ -66,8 +66,11 @@ pub(super) struct Walk {
     delay: u32,
     block_last: u32,
     block_delay: u32,
-    generation: u32,
-    status_generation: u32,
+    queued: Option<Endpoint>,
+    repair: u16,
+    resume_wait: bool,
+    wait_start: u32,
+    displaced: Option<Key>,
     init_at: u32,
     initializing: Endpoint,
     postponed: u16,
@@ -82,8 +85,11 @@ impl Walk {
         delay: 0,
         block_last: 0,
         block_delay: 0,
-        generation: 0,
-        status_generation: 0,
+        queued: None,
+        repair: 0,
+        resume_wait: false,
+        wait_start: 0,
+        displaced: None,
         init_at: 0,
         initializing: VACANT,
         postponed: 0,
@@ -115,7 +121,7 @@ impl Cache<'_> {
         w.init_at = ms;
         w.initializing = path;
         // A read still queued at the arbitration boundary must requalify.
-        w.generation = (self.state.generation).wrapping_sub(1);
+        w.queued = None;
     }
 
     fn supported_byte(&self, path: Endpoint, block: u8) -> Option<u8> {
@@ -338,11 +344,95 @@ impl Cache<'_> {
             .is_some_and(|w| w.heard_peer && ms.wrapping_sub(w.peer_at) < DEVICE_TTL_SECONDS * 1000)
             && !self.background_reply_pending(port, ms)
     }
-    fn stamp_probe(&mut self, port: usize) -> Option<()> {
-        let w = self.status.walks.get_mut(port)?;
-        w.generation = self.state.generation;
-        w.status_generation = self.status.generation;
-        Some(())
+    #[inline(never)]
+    pub(in crate::block_cache) fn invalidate_probe(&mut self, path: Endpoint) {
+        if let Some(w) = self.status.walks.get_mut(usize::from(path.port()))
+            && w.queued == Some(path)
+        {
+            w.queued = None;
+        }
+    }
+
+    pub(in crate::block_cache) fn invalidate_line(&mut self, port: u8) {
+        for (i, w) in self.status.walks.iter_mut().enumerate() {
+            if i == usize::from(port)
+                || w.queued
+                    .is_some_and(|p| p != VACANT && self.routes.includes_port(p, port))
+            {
+                w.queued = None;
+            }
+        }
+    }
+
+    // The peer's normal profile repairs its catalog. Also keep a bounded
+    // read hint for the last instance, even for an unrecognized model.
+    pub(in crate::block_cache) fn remember_displaced(&mut self, key: Key) {
+        if key.node() != 0
+            && let Some(w) = self.status.walks.get_mut(usize::from(key.port()))
+        {
+            w.displaced = Some(key);
+        }
+    }
+
+    pub(in crate::block_cache) fn forget_hints(&mut self, port: u8, address: Option<(u8, u8)>) {
+        for w in &mut self.status.walks {
+            if w.displaced.is_some_and(|k| {
+                self.routes.includes_port(k.endpoint(), port)
+                    && address.is_none_or(|a| a == (k.subnet, k.node()))
+            }) {
+                w.displaced = None;
+            }
+        }
+    }
+
+    pub(super) fn prioritize(&mut self, path: Endpoint) {
+        if let Some(w) = self.status.walks.get_mut(usize::from(path.port())) {
+            if w.repair == 0 {
+                w.repair = CAPACITY as u16;
+            }
+            if w.delay == VERIFY_MS {
+                w.resume_wait = true;
+                w.wait_start = w.last;
+                w.delay = REQUEST_SPACING_MS;
+            }
+        }
+    }
+
+    fn probe_owner(&self, i: usize) -> Option<Endpoint> {
+        let slot = if i < STAGE_START {
+            return Some(VACANT); // line query, not derived from a peer
+        } else if i < DEVICE_START {
+            i - STAGE_START
+        } else if i < OBSERVED_START {
+            (i - DEVICE_START) / 2
+        } else {
+            return Some(self.path(self.sample(i - OBSERVED_START)?));
+        };
+        Some(self.store.keys.get(slot)?.endpoint())
+    }
+
+    // Spend one slice on suspect values before resuming the ordinary cursor.
+    // One discovery per peer also repairs channel names and inactive entries.
+    fn repair_status(&mut self, port: usize, i: usize, ms: u32) -> Option<Request> {
+        let s = self.sample(i)?;
+        let path = self.path(s);
+        if !s.suspect()
+            || usize::from(path.port()) != port
+            || !self.state.presence.recently_heard(path)
+        {
+            return None;
+        }
+        if super::kind(s.id()) == IO_REPLY && self.entry(Key::identity(path)).is_some() {
+            if !self.state.presence.take_io(path) {
+                return None;
+            }
+            return Request::gateway_class_zero(
+                path.port(),
+                StatusService::IoDiscovery as u32,
+                &[path.subnet, path.node()],
+            );
+        }
+        self.status_request(port, OBSERVED_START + i, ms)
     }
     pub fn next_status_probe(&mut self, port: usize, ms: u32) -> Option<Request> {
         let w = self.status.walks.get_mut(port)?;
@@ -352,11 +442,28 @@ impl Cache<'_> {
         {
             return None;
         }
+        if w.repair == 0 && w.resume_wait {
+            w.resume_wait = false;
+            w.last = w.wait_start;
+            w.delay = VERIFY_MS;
+            return None;
+        }
         w.last = ms;
         w.delay = SLOT_MS;
         w.stage_candidate = 0;
         if !self.line_active(port, ms) {
             return None;
+        }
+        let w = self.status.walks.get_mut(port)?;
+        if w.repair != 0 && !w.snow_only {
+            let i = CAPACITY - usize::from(w.repair);
+            w.repair -= 1;
+            let req = self.repair_status(port, i, ms)?;
+            let owner = self.probe_owner(OBSERVED_START + i)?;
+            let w = self.status.walks.get_mut(port)?;
+            w.queued = Some(owner);
+            w.delay = REQUEST_SPACING_MS;
+            return Some(req);
         }
         for _ in 0..IDENTITY_SLICE {
             let i = usize::from(self.status.walks.get(port)?.cursor);
@@ -386,7 +493,8 @@ impl Cache<'_> {
                 } else {
                     w.delay = w.delay.max(REQUEST_SPACING_MS);
                 }
-                self.stamp_probe(port)?;
+                let owner = self.probe_owner(i)?;
+                self.status.walks.get_mut(port)?.queued = Some(owner);
                 return Some(req);
             }
             // Never walk multiple variable-cost status rows in a slice.
@@ -433,16 +541,27 @@ impl Cache<'_> {
         if !self.line_active(port, ms) {
             return None;
         }
+        let refill = self.refill_ready();
         let w = self.status.walks.get_mut(port)?;
-        let i = usize::from(w.block_cursor);
-        w.block_cursor = (w.block_cursor + 1) % SLOTS as u16;
-        let key = *self.store.keys.get(i)?;
-        if key.route <= TOMBSTONE
-            || usize::from(key.port()) != port
-            || key.node() == 0
-            || !self.store.trusted(i)
-            || !self.state.presence.recently_heard(key.endpoint())
-        {
+        let key = if refill && let Some(k) = w.displaced.take() {
+            if self.entry(k).is_some() {
+                return None;
+            }
+            k
+        } else {
+            let i = usize::from(w.block_cursor);
+            w.block_cursor = (w.block_cursor + 1) % SLOTS as u16;
+            let k = *self.store.keys.get(i)?;
+            if k.route <= TOMBSTONE
+                || usize::from(k.port()) != port
+                || k.node() == 0
+                || !self.store.trusted(i)
+            {
+                return None;
+            }
+            k
+        };
+        if !self.state.presence.recently_heard(key.endpoint()) {
             return None;
         }
         let req = Query::new(
@@ -454,13 +573,14 @@ impl Cache<'_> {
         )?
         .background_frame(port as u8)?;
         self.status.walks.get_mut(port)?.block_delay = BLOCK_SPACING_MS;
-        self.stamp_probe(port)?;
+        self.status.walks.get_mut(port)?.queued = Some(key.endpoint());
         Some(req)
     }
     pub fn status_probe_current(&self, port: usize) -> bool {
-        self.status.walks.get(port).is_some_and(|w| {
-            w.generation == self.state.generation && w.status_generation == self.status.generation
-        })
+        self.status
+            .walks
+            .get(port)
+            .is_some_and(|w| w.queued.is_some())
     }
     pub fn status_probe_sent(&mut self, port: usize, ms: u32) {
         self.status.probes = self.status.probes.saturating_add(1);

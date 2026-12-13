@@ -63,7 +63,12 @@ fn optional_scan_keys_yield_to_operating_state_even_when_recently_seen() {
             0,
         );
         observe(c, 0, 0x367, &[1, 0, 0], 11);
-        assert_eq!(&c.status_report().unwrap().payload()[5..], &[3]);
+        let removal = c.status_report().unwrap();
+        assert_eq!(&removal.payload()[5..], &[4, 1, 0, 0, 1, 0, 0]);
+        assert_eq!(
+            &c.status_report().unwrap().payload()[5..11],
+            &[1, 1, 1, 1, 0, 0]
+        );
         let d = directory(c);
         assert_eq!(&d[11..15], &0u32.to_le_bytes());
         assert_eq!(&d[22..24], &(initial_bytes + 5).to_le_bytes());
@@ -479,7 +484,7 @@ fn independent_block_rotation_checks_trusted_values_without_invalidating_them() 
             185,
         );
         observe(c, 1, message::BLOCK_REPORT, &[0x14, 0, 2, 0, 1], 185);
-        let before = c.state.generation;
+        let before = c.state.changes.generation;
         let mut reads = std::vec::Vec::new();
         for ms in (185_000..218_000).step_by(8) {
             c.presence_time(ms / 1000);
@@ -496,7 +501,51 @@ fn independent_block_rotation_checks_trusted_values_without_invalidating_them() 
                     .unwrap()
             }));
         }
-        assert_eq!(c.state.generation, before);
+        assert_eq!(c.state.changes.generation, before);
+    });
+}
+
+#[test]
+fn other_routes_cannot_cancel_queued_probes_but_owner_changes_can() {
+    check(|c| {
+        for port in 0..PORT_COUNT {
+            observe(c, port, 0x2e7, &id(107201, 1234), 185);
+            assert!(
+                (185_000..195_000)
+                    .step_by(8)
+                    .any(|t| c.next_block_verify(port, t).is_some())
+            );
+        }
+        for port in 0..PORT_COUNT {
+            assert!(c.status_probe_current(port));
+            c.observe(port, &frame(0x2e7, 3, &[0x14, 0, 2, 1]), 195001, false);
+            assert!(c.status_probe_current(port));
+            observe(c, port, 0x367, &[1, 1, 0], 196);
+            assert!(!c.status_probe_current(port));
+        }
+    });
+}
+
+#[test]
+fn gap_prioritizes_one_discovery_per_peer_before_routine_verification() {
+    check(|c| {
+        observe(c, 0, 0x2e7, &id(107201, 1234), 65);
+        for n in 0..5 {
+            observe(c, 0, 0x1f5, &[1, 2, n, 5, 0, 0, 0, 0, 0, 0, 1, 0, 0], 65);
+        }
+        for ms in (65000..125000).step_by(8) {
+            c.next_status_probe(0, ms);
+        }
+        c.gap(0, 126000);
+        let mut count = 0;
+        for ms in (126000..150000).step_by(8) {
+            if let Some(r) = c.next_status_probe(0, ms) {
+                assert_eq!(r, Request::new(0, &[0x1f, 0x60, 0, 2, 1, 2]).unwrap());
+                count += 1;
+            }
+        }
+        assert_eq!(count, 1);
+        assert!(rows(c).iter().all(|r| r[8] == 1));
     });
 }
 

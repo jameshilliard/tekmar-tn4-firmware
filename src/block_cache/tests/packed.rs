@@ -34,7 +34,7 @@ fn late_map_recovers_a_full_cache_without_a_repeat_identity() {
         peer(c, 0, 0x21, 31, message::MASTER_PRESENT, LOOPS);
         // A header alone does not establish whether the second line forwards the first.
         peer(c, 1, 0x22, 31, message::MASTER_PRESENT, &[]);
-        let count = 350u16;
+        let count = SLOTS as u16 / 2 + 94;
         let rows = |c: &mut Cache, n: u16| {
             let [lo, hi] = (0x200 + n).to_le_bytes();
             for p in [1, 0] {
@@ -51,7 +51,9 @@ fn late_map_recovers_a_full_cache_without_a_repeat_identity() {
         assert_eq!(usize::from(c.state.used), SLOTS);
         assert_eq!(c.routes.groups(), 0);
         assert_eq!(c.state.missed, 0);
-        assert!(c.state.reset_notice);
+        let admissions = 2 * u32::from(count + 1);
+        assert_eq!(c.state.changes.generation, admissions * 2 - SLOTS as u32);
+        c.state.changes.subscribe(true);
 
         peer(c, 1, 0x22, 31, message::MASTER_PRESENT, LOOPS);
         settle(c); // No identity, setting or other frame after the recovered map.
@@ -66,7 +68,7 @@ fn late_map_recovers_a_full_cache_without_a_repeat_identity() {
         assert_eq!(c.state.used, count + 1);
         assert_eq!(c.store.payload_used(), count + 6);
         assert_eq!(c.state.missed, misses);
-        assert!(c.state.reset_notice);
+        assert!(c.state.changes.resync);
     });
 }
 
@@ -103,14 +105,15 @@ fn confirmed_second_path_updates_the_same_slot_without_losing_unique_blocks() {
         topology(c);
         let from_direct = report(c, 0, &[0x10, 1, 1, 20]).unwrap();
         let from_other = report(c, 1, &[0x11, 1, 1, 25]).unwrap();
+        c.state.changes.subscribe(true);
         for p in [0, 1] {
             report(c, p, ID);
         }
         assert_eq!(c.state.used, 3);
-        assert!(c.state.reset_notice);
-        let generation = c.state.generation;
+        assert!(c.state.changes.resync);
+        let generation = c.state.changes.generation;
         assert_eq!(report(c, 1, &[0x10, 1, 1, 20]), None);
-        assert_eq!(c.state.generation, generation);
+        assert_eq!(c.state.changes.generation, generation);
         assert_eq!(report(c, 1, &[0x10, 1, 1, 21]), Some(from_direct));
         assert_eq!(report(c, 0, &[0x10, 1, 1, 21]), None);
         assert_eq!(
@@ -202,11 +205,12 @@ fn exhausted_value_pool_reclaims_a_neighbor_and_preserves_the_replacement_slot()
         let short = [255, 2, 1, 7];
         let slot = report(c, 0, &short).unwrap();
         let used = c.state.used;
+        c.state.changes.subscribe(true);
         data[..2].copy_from_slice(&[255, 2]);
         assert_eq!(report(c, 0, &data), Some(slot));
         assert_eq!(&c.notify(slot).payload()[15..], data);
         assert_eq!((c.state.used, c.state.missed), (used - 1, 0));
-        assert!(c.state.reset_notice);
+        assert!(!c.state.changes.resync);
         assert_eq!(report(c, 0, &[255, 2, 0]), Some(slot));
         assert_eq!(&c.notify(slot).payload()[15..], &[255, 2, 0]);
         assert_eq!(report(c, 0, &data), Some(slot));

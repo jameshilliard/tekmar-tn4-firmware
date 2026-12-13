@@ -81,17 +81,7 @@ impl Traffic {
     // Physical addresses stay separate even after a confirmed alias merge.
     // Row byte 3 marks a route protected by the Normal presence directory.
     pub(crate) fn retire(&mut self, matches: impl Fn(Path) -> bool) {
-        for i in (0..self.pool.len()).rev() {
-            let path = self
-                .pool
-                .rows()
-                .nth(i)
-                .and_then(|r| r.first_chunk())
-                .copied();
-            if path.is_some_and(&matches) {
-                self.pool.remove(i);
-            }
-        }
+        self.pool.retire_routes(matches);
     }
 
     pub(crate) fn detach(&mut self) {

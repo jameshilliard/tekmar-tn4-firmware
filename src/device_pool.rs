@@ -5,7 +5,8 @@
 use crate::inventory::{Device, NODES, SLOTS};
 use crate::tn4::PORT_COUNT;
 
-pub(crate) const BYTES: usize = if PORT_COUNT == 4 { 20_732 } else { 19_428 };
+// Main SRAM after the 1024 keys, per-board protocol state and both stack reservations.
+pub(crate) const BYTES: usize = if PORT_COUNT == 4 { 16_164 } else { 15_580 };
 pub(crate) const ROW: usize = 4 + 4 * size_of::<u32>();
 pub(crate) const ROUTES: usize = BYTES / ROW;
 const DEVICE: usize = size_of::<Device>();
@@ -29,6 +30,7 @@ pub(crate) struct DevicePool {
 }
 
 // copy_within can panic. Validate both ranges before any overlapping move.
+#[inline(never)]
 pub(super) fn slide(bytes: &mut [u8], from: usize, to: usize, count: usize) -> Option<()> {
     bytes.get(from..)?.get(..count)?;
     bytes.get(to..)?.get(..count)?;
@@ -59,6 +61,8 @@ impl DevicePool {
         self.routes_end() - self.len() * ROW
     }
 
+    // Keep shared address calculations out of the many Thumb-1 callers.
+    #[inline(never)]
     pub(crate) fn capacity(&self) -> usize {
         self.status_end() - usize::from(self.status)
     }
@@ -84,6 +88,7 @@ impl DevicePool {
         self.status
     }
 
+    #[inline(never)]
     pub(crate) fn status(&self, offset: u16) -> Option<&[u8]> {
         let end = self.status_end();
         let start = end.checked_sub(usize::from(offset))?;
@@ -100,16 +105,32 @@ impl DevicePool {
 
     pub(crate) fn add_status(
         &mut self,
+        before: u16,
         size: usize,
         write: impl FnOnce(&mut [u8]) -> Option<()>,
     ) -> Option<u16> {
         if size > self.free() {
             return None;
         }
-        let end = self.capacity();
-        write(self.bytes.get_mut(end - size..end)?)?;
+        let lower = usize::from(self.status.checked_sub(before)?);
+        let start = self.capacity();
+        slide(&mut self.bytes, start, start - size, lower)?;
+        let end = start + lower;
+        if write(self.bytes.get_mut(end - size..end)?).is_none() {
+            slide(&mut self.bytes, start - size, start, lower)?;
+            return None;
+        }
         self.status += size as u16;
-        Some(self.status)
+        Some(before + size as u16)
+    }
+
+    pub(crate) fn pack_status(&mut self, offset: u16, size: usize, shift: u16) {
+        let src = self.status_end() - usize::from(offset);
+        let _ = slide(&mut self.bytes, src, src + usize::from(shift), size);
+    }
+
+    pub(crate) fn trim_status(&mut self, bytes: u16) {
+        self.status -= bytes;
     }
 
     pub(crate) fn remove_status(&mut self, offset: u16, size: usize) -> Option<()> {
@@ -174,6 +195,32 @@ impl DevicePool {
         Some(i)
     }
 
+    pub(crate) fn retire_routes(&mut self, matches: impl Fn([u8; 3]) -> bool) {
+        let mut kept = 0;
+        for i in 0..self.len() {
+            let Some(path) = self.rows().nth(i).and_then(|r| r.first_chunk()) else {
+                return;
+            };
+            if !matches(*path) {
+                if i != kept {
+                    let end = self.routes_end();
+                    let _ = slide(
+                        &mut self.bytes,
+                        end - (i + 1) * ROW,
+                        end - (kept + 1) * ROW,
+                        ROW,
+                    );
+                }
+                kept += 1;
+            }
+        }
+        let retired = self.len() - kept;
+        if retired != 0 && self.close(self.status_end(), retired * ROW).is_some() {
+            self.routes = kept as u16;
+            self.generation = self.generation.wrapping_add(retired as u32);
+        }
+    }
+
     pub(crate) fn remove(&mut self, i: usize) {
         if i >= self.len() {
             return;
@@ -204,11 +251,13 @@ impl DevicePool {
         (index != 0).then(|| BYTES - usize::from(index) * DEVICE)
     }
 
+    #[inline(never)]
     pub(crate) fn device(&self, port: usize, node: usize) -> Option<&Device> {
         let start = self.row(port, node)?;
         bytemuck::try_from_bytes(self.bytes.get(start..start + DEVICE)?).ok()
     }
 
+    #[inline(never)]
     pub(crate) fn device_mut(&mut self, port: usize, node: usize) -> Option<&mut Device> {
         let start = self.row(port, node)?;
         bytemuck::try_from_bytes_mut(self.bytes.get_mut(start..start + DEVICE)?).ok()
@@ -226,7 +275,7 @@ impl DevicePool {
         self.device_mut(port, node)
     }
 
-    pub(crate) fn remove_device(&mut self, port: usize, node: usize) {
+    fn unlink_device(&mut self, port: usize, node: usize) {
         let Some(slot) = Self::slot(port, node) else {
             return;
         };
@@ -237,14 +286,38 @@ impl DevicePool {
             return;
         };
         let from = self.routes_end();
-        if slot < SLOTS
-            && last < SLOTS
-            && slide(&mut self.bytes, from, start, DEVICE).is_some()
-            && self.close(from, DEVICE).is_some()
-        {
+        if slot < SLOTS && last < SLOTS && slide(&mut self.bytes, from, start, DEVICE).is_some() {
             self.index[last] = self.index[slot];
             self.index[slot] = 0;
             self.devices -= 1;
+        }
+    }
+
+    pub(crate) fn remove_device(&mut self, port: usize, node: usize) {
+        let end = self.routes_end();
+        self.unlink_device(port, node);
+        self.close_devices(end);
+    }
+
+    #[inline(never)]
+    pub(crate) fn remove_devices(&mut self, remove: &mut dyn FnMut(usize, usize, &Device) -> bool) {
+        let end = self.routes_end();
+        for p in 0..PORT_COUNT {
+            for n in 0..NODES {
+                if self.device(p, n).is_some_and(|d| remove(p, n, d)) {
+                    self.unlink_device(p, n);
+                }
+            }
+        }
+        self.close_devices(end);
+    }
+
+    fn close_devices(&mut self, end: usize) {
+        let freed = self.routes_end() - end;
+        if freed != 0 {
+            // While unlinking, status and counters still occupy their original ranges.
+            let start = self.capacity() - freed;
+            let _ = slide(&mut self.bytes, start, start + freed, end - start);
         }
     }
 

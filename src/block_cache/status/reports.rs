@@ -61,45 +61,6 @@ pub(super) fn family(id: u32) -> Family {
     }
 }
 
-pub(in crate::block_cache) fn eligible(id: u32) -> bool {
-    matches!(
-        id,
-        snowmelt::REPORT
-            | TANK
-            | IO_CHANGE
-            | IO_REPLY
-            | IO_DISCOVERY
-            | ACCESS
-            | DHW
-            | PLANT_OUTPUT
-            | WWSD
-            | MIXING_PRESENT
-            | MIXING
-            | DEMAND
-            | STAGE
-            | MODE_SYNC
-            | FC_MEMBER
-            | FC_MASTER
-            | HEARTBEAT
-            | LOOP
-            | MASTER
-            | message::ZONE_SYNC_ADJUSTMENT
-            | message::RH_REPORT
-            | message::REAL_TIME_CLOCK_REPORT
-            | message::OUTDOOR_TEMPERATURE_REPORT
-            | message::MASTER_PRESENT
-            | message::NETWORK_ERROR
-            | message::SETPOINT_ENABLE_REPORT
-            | message::SETPOINT_STATUS
-            | message::FAN_DUCT_STATUS
-            | message::SLAB_STATUS
-            | message::SCHEDULE_STATUS
-            | message::AIR_GROUP_MEMBER_STATUS
-            | message::AIR_GROUP_MASTER_STATUS
-            | message::AIR_GROUP_CONFIG
-    )
-}
-
 // Discriminate only fields that identify a concurrent value on a given route.
 // When an output's device count changes, its device number and subtype do not.
 pub(super) fn selector(id: u32, data: &[u8]) -> Option<u32> {

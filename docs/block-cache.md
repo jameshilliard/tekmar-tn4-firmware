@@ -79,14 +79,16 @@ are little-endian. None of these operations transmits on a tN4 line.
 | Request, `01 cursor:u16` | Echo the request body, then `slot:u16 generation:u32 port:u8 subnet:u8 node:u8 block:u16 support:u8 data...`; echo only ends the walk |
 | Request, `02 age:u8` | Echo the request body, then `sequence:u32 gateway_ms:u32 port:u8 subnet:u8 node:u8 block:u16 instance:u8 changed_mask:u8 before[8] after[8]`; echo only if empty |
 | Update, one byte 0 or 1 | Echo the setting. Enable (1) or disable (0) shared UART change reporting, initially off. |
-| Report (unsolicited) | `01` followed by the same row starting at `slot` (no request cursor), or `03` to discard the old snapshot and enumerate again. |
+| Report (unsolicited) | `01` followed by the same row starting at `slot` (no request cursor), `04 slot:u16 generation:u32` to remove one occupant, or `03` to discard the old snapshot and enumerate again. |
 
 Start at cursor 0, then use returned slot + 1. Slot numbers are storage
 positions, not stable device IDs. Decode selectors from the block payload.
 Match the echoed cursor or age before accepting a response on a shared UART.
 On a shared connection, listen for Reports **before** enabling reporting, then
-walk the rows while retaining concurrent deltas. A row's generation is the
-whole-cache generation at serialization, not the row's age. Apply newer
+walk the rows while retaining concurrent deltas. A queried row carries the
+directory generation at serialization. A delta carries the generation of its
+change. Remove the old key from all indexes before reusing its slot; the
+replacement is an ordinary row with a new generation. Apply newer
 deltas in order modulo 2^32; a generation gap, reset notice, reconnect or gateway reboot
 requires a new walk. Check the gateway's generation during idle periods:
 a lost final report has no following delta to reveal the gap. Do not turn
@@ -97,7 +99,7 @@ a resync notice replaces lost changes; the gateway never waits for a client.
 ## Shared device storage
 
 One foreground-owned SRAM arena serves all four kinds of records. It is
-19,428 bytes on either 482 and 20,732 bytes on the 485. From low addresses
+15,580 bytes on either 482 and 16,164 bytes on the 485. From low addresses
 to high addresses:
 
 | Region | Cost |
@@ -114,17 +116,30 @@ inventory and counter removal can move the last row into the vacated row.
 The arena needs no free list, alignment holes or heap. Same-size updates
 do not compact. The interrupt handlers never access this storage.
 
-The 512 block keys, masks, lengths, status offsets, inventory index and
+Status values are packed in slot order. Bulk retirement copies survivors
+once and adjusts each offset once. A batch of route or inventory removals
+moves the lower regions as a unit, not once per disappearing row.
+
+The 1,024 block keys, masks, lengths, status offsets, inventory index and
 per-line protocol state live outside the arena. Block and status directories
 each report `payload_capacity` as their own used bytes plus the **same**
 free range at query time. Subtract usage to find headroom; do not add
 capacities. A zero ceiling is possible when another region fills the arena.
 
 A new valid record does not wait for a quiet-device probe. For byte pressure
-the gateway reclaims unowned counters, then operating samples by priority,
-then blocks. A full slot directory reclaims its own entries. Block selection
-rotates through suspect values first, then other values and finally identity.
-A growing block keeps its slot. Evictions invalidate subscribers' snapshots.
+the gateway reclaims unowned counters, suspect values, optional snowmelt
+keys and I/O channels, ordinary configuration, current telemetry, faults,
+then identity. A full slot directory reclaims its own entries. A growing
+block keeps its slot. Pressure removal normally emits a single-slot delta.
+Bulk topology changes, an overwritten pending update or queue overflow
+require resynchronization.
+
+Reclamation marks the owner incomplete. Once there is a spare slot and
+space for a maximum block, maintenance revisits one peer at a time to
+repair missing catalog entries or reacquire identity. The verification
+cursor also retains one displaced key per line, including its selector,
+for a directed read even outside the catalog. Additional noncatalog keys
+can require a new report or an explicit read. No eviction waits for a reply.
 A missing row is unknown, not a zero or proof the device has gone away.
 See [presence](presence.md#checking-a-quiet-peer) for peer retirement.
 

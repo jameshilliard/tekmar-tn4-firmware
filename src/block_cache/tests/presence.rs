@@ -69,6 +69,7 @@ fn pressure_reclaims_verified_device_identity_settings_and_counts_together() {
         c.presence_time(RETENTION_SECONDS + 1);
         report(c, 2, 0x2020, &[2]);
         assert_eq!(usize::from(c.state.used), SLOTS);
+        c.state.changes.subscribe(true);
         report(c, 3, 0x3020, &[3]);
         assert_eq!((c.state.used as usize, c.state.missed), (SLOTS, 0));
         let old = Endpoint::at(0, 1, 1);
@@ -85,7 +86,7 @@ fn pressure_reclaims_verified_device_identity_settings_and_counts_together() {
             u32::from_le_bytes(stats[19..23].try_into().unwrap()),
             (SLOTS - 1) as u32
         );
-        assert!(c.state.reset_notice);
+        assert!(c.state.changes.resync);
         c.observe(0, &id, 0, false);
         let slot = c.entry(Key::identity(Endpoint::at(0, 1, 1))).unwrap();
         assert!(c.store.needs_walk(slot));

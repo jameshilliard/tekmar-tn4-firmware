@@ -29,7 +29,7 @@ SECTIONS {
     __data_load = LOADADDR(.data);
     .main_bss (NOLOAD) : ALIGN(4) {
         __main_start = .;
-        *(.bss.inventory .bss.normal_reads .bss.cache_state)
+        *(.bss.inventory .bss.cache_state)
         . = ALIGN(4);
         __main_end = .;
     } > RAM

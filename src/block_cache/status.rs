@@ -5,7 +5,6 @@ use crate::trpc::{BridgeError, Call, Reply, method, service};
 
 mod reports;
 mod sweep;
-pub(super) use reports::eligible;
 use reports::{kind, selector};
 
 // Directory capacity, slot and cursor are all single bytes on the wire.
@@ -13,7 +12,6 @@ const CAPACITY: usize = u8::MAX as usize;
 const HEADER: usize = 8; // seen seconds, tag, payload length or inline snow word
 const GROUPS: usize = 8;
 const ROW: u8 = 1;
-const RESYNC: u8 = 3;
 const VACANT: Endpoint = Endpoint {
     route: 0,
     subnet: 0,
@@ -85,12 +83,15 @@ impl Sample {
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
-enum Priority {
+pub(super) enum Priority {
+    Suspect,
     Optional,
     Directory,
     Channel,
+    Configuration,
     Telemetry,
     Fault,
+    Identity,
 }
 
 const FIRST_READING: u8 = 0x19;
@@ -131,18 +132,15 @@ pub struct StatusCache {
     offsets: [u16; CAPACITY],
     groups: [SnowGroup; GROUPS],
     used: u8,
-    generation: u32,
+    changes: super::changes::Changes,
     missed: u32,
     probes: u32,
     evictions: u32,
-    subscribed: bool,
-    resync: bool,
-    pending: heapless::Deque<u8, 24>,
     walks: [sweep::Walk; PORT_COUNT],
 }
 
 #[cfg(target_pointer_width = "32")]
-const _: () = assert!(core::mem::size_of::<StatusCache>() <= 816);
+const _: () = assert!(core::mem::size_of::<StatusCache>() <= 864);
 
 impl Default for StatusCache {
     fn default() -> Self {
@@ -156,41 +154,23 @@ impl StatusCache {
             offsets: [0; CAPACITY],
             groups: [SnowGroup::EMPTY; GROUPS],
             used: 0,
-            generation: 0,
+            changes: super::changes::Changes::EMPTY,
             missed: 0,
             probes: 0,
             evictions: 0,
-            subscribed: false,
-            resync: false,
-            pending: heapless::Deque::new(),
             walks: [sweep::Walk::EMPTY; PORT_COUNT],
         }
     }
     pub fn lost(&mut self) {
-        self.resync = self.subscribed;
-        self.pending.clear();
-    }
-    fn changed(&mut self, slot: usize) {
-        self.generation = self.generation.wrapping_add(1);
-        let slot = slot as u8;
-        if self.subscribed
-            && !self.resync
-            && (self.pending.iter().any(|&i| i == slot) || self.pending.push_back(slot).is_err())
-        {
-            self.lost();
-        }
-    }
-    fn invalidated(&mut self) {
-        self.generation = self.generation.wrapping_add(1);
-        self.lost();
+        self.changes.lost();
     }
     pub(super) fn clear(&mut self) {
         self.offsets.fill(0);
         self.groups.fill(SnowGroup::EMPTY);
         self.used = 0;
         self.walks.fill(sweep::Walk::EMPTY);
-        self.subscribed = false;
-        self.invalidated();
+        self.changes.subscribe(false);
+        self.changes.invalidated();
     }
     fn group_for(&self, path: Endpoint, address: u8) -> Option<usize> {
         self.groups
@@ -264,6 +244,7 @@ impl Cache<'_> {
 
     fn remove_sample(&mut self, i: usize) -> Option<()> {
         let s = self.sample(i)?;
+        self.invalidate_probe(self.path(s));
         let size = s.size();
         self.store.pool_mut().remove_status(s.offset, size)?;
         *self.status.offsets.get_mut(i)? = 0;
@@ -272,29 +253,42 @@ impl Cache<'_> {
                 *off -= size as u16;
             }
         }
+        self.release_sample(s);
+        Some(())
+    }
+
+    fn release_sample(&mut self, s: Sample) {
         if let Some(g) = s.group().and_then(|g| self.status.groups.get_mut(g)) {
             g.refs -= 1;
         }
         self.status.used -= 1;
-        Some(())
     }
 
-    pub(super) fn retire_where(&mut self, matches: impl Fn(Endpoint, u32, &super::Routes) -> bool) {
-        let used = self.status.used;
+    pub(super) fn retire_where(&mut self, matches: &dyn Fn(Endpoint, u32, &super::Routes) -> bool) {
+        // Offsets increase with slot number, so a survivor moves only once.
+        let mut removed = 0;
         for i in 0..CAPACITY {
-            if let Some(s) = self.sample(i)
-                && matches(self.path(s), s.id(), self.routes)
-            {
-                self.remove_sample(i);
+            let Some(s) = self.sample(i) else { continue };
+            if matches(self.path(s), s.id(), self.routes) {
+                self.invalidate_probe(self.path(s));
+                self.status.offsets[i] = 0;
+                self.release_sample(s);
+                removed += s.size() as u16;
+            } else if removed != 0 {
+                self.store
+                    .pool_mut()
+                    .pack_status(s.offset, s.size(), removed);
+                self.status.offsets[i] -= removed;
             }
         }
-        if self.status.used != used {
-            self.status.invalidated();
+        if removed != 0 {
+            self.store.pool_mut().trim_status(removed);
+            self.status.changes.invalidated();
         }
     }
 
     pub(super) fn readdress_snowmelt(&mut self, path: Endpoint) {
-        self.retire_where(|p, id, _| p == path && id == snowmelt::REPORT);
+        self.retire_where(&|p, id, _| p == path && id == snowmelt::REPORT);
     }
 
     pub(super) fn status_gap(&mut self, port: usize) {
@@ -306,11 +300,16 @@ impl Cache<'_> {
             {
                 s.tag |= SUSPECT;
                 self.write_header(s);
+                let path = self.path(s);
+                if kind(s.id()) == reports::IO_REPLY {
+                    self.state.presence.mark_io(path);
+                }
+                self.prioritize(path);
                 changed = true;
             }
         }
         if changed {
-            self.status.invalidated();
+            self.status.changes.invalidated();
         }
     }
 
@@ -334,34 +333,34 @@ impl Cache<'_> {
     }
 
     // Priority orders victims; it never pins an entry against all future traffic.
-    pub(super) fn evict_sample(&mut self) -> bool {
+    pub(super) fn status_victim(&self) -> Option<(Priority, usize)> {
         let now = self.state.presence.seconds();
-        let victim = self
-            .samples()
+        self.samples()
             .filter_map(|(i, s)| {
-                let class = if let Some(data) = self.snow(s) {
+                let class = if s.suspect() {
+                    Priority::Suspect
+                } else if let Some(data) = self.snow(s) {
                     priority(snowmelt::REPORT, &data)
                 } else {
                     priority(s.id(), self.payload(s)?)
                 };
                 Some((
                     class,
-                    !s.suspect(),
                     s.tag & UNCHANGED == 0,
                     core::cmp::Reverse(now.wrapping_sub(s.seen)),
                     s.offset, // oldest insertion first even within the same second
                     i,
                 ))
             })
-            .min();
-        if let Some((.., i)) = victim
-            && self.remove_sample(i).is_some()
-        {
-            self.status.evictions = self.status.evictions.saturating_add(1);
-            self.status.invalidated();
-            return true;
-        }
-        false
+            .min()
+            .map(|(class, .., i)| (class, i))
+    }
+
+    pub(super) fn evict_sample(&mut self, i: usize) -> Option<()> {
+        self.remove_sample(i)?;
+        self.status.evictions = self.status.evictions.saturating_add(1);
+        self.status.changes.changed(i, true);
+        Some(())
     }
 
     fn write_header(&mut self, sample: Sample) -> Option<()> {
@@ -382,7 +381,7 @@ impl Cache<'_> {
         old: Option<usize>,
     ) -> Option<()> {
         if usize::from(self.status.used) == CAPACITY {
-            self.evict_sample();
+            self.evict_sample(self.status_victim()?.1)?;
         }
         let i = old.or_else(|| self.status.offsets.iter().position(|&s| s == 0))?;
         let group = if let (snowmelt::REPORT, &[address, 1, key, lo, hi]) = (sample.id(), data)
@@ -397,12 +396,19 @@ impl Cache<'_> {
         };
         let size = sample.size();
         self.make_room(size, None)?;
-        let slot = self.status.offsets.get_mut(i)?;
+        let (previous, rest) = self.status.offsets.split_at_mut_checked(i)?;
+        let (slot, following) = rest.split_first_mut()?;
+        let before = previous
+            .iter()
+            .rev()
+            .copied()
+            .find(|&offset| offset != 0)
+            .unwrap_or(0);
         let group = match group {
             Some((g, address)) => Some((self.status.groups.get_mut(g)?, address)),
             None => None,
         };
-        *slot = self.store.pool_mut().add_status(size, |dst| {
+        *slot = self.store.pool_mut().add_status(before, size, |dst| {
             let (header, body) = dst.split_first_chunk_mut::<HEADER>()?;
             *header = sample.header();
             if let Some((entry, address)) = group {
@@ -418,8 +424,14 @@ impl Cache<'_> {
             }
             Some(())
         })?;
+        for offset in following {
+            if *offset != 0 {
+                *offset += size as u16;
+            }
+        }
         self.status.used += 1;
-        self.status.changed(i);
+        self.invalidate_probe(path);
+        self.status.changes.changed(i, false);
         Some(())
     }
     fn record(&mut self, path: Endpoint, id: u32, data: &[u8], now: u32) {
@@ -480,7 +492,7 @@ impl Cache<'_> {
         if self.store_sample(path, sample, data, existing).is_none() {
             self.status.missed = self.status.missed.saturating_add(1);
             if existing.is_some() {
-                self.status.invalidated();
+                self.status.changes.invalidated();
             }
         }
     }
@@ -512,7 +524,8 @@ impl Cache<'_> {
         }
         self.write_header(sample);
         if !silent {
-            self.status.changed(i);
+            self.invalidate_probe(self.path(sample));
+            self.status.changes.changed(i, false);
         }
     }
 
@@ -559,32 +572,21 @@ impl Cache<'_> {
         }
     }
     pub fn status_report(&mut self) -> Option<Reply> {
-        if !self.status.subscribed {
-            return None;
+        let (mut r, row) = self.status.changes.next(method::NORMAL_STATUS_CACHE)?;
+        if let Some((i, generation)) = row {
+            self.status_row(&mut r, i, generation);
         }
-        if core::mem::take(&mut self.status.resync) {
-            return Some(Reply::report(method::NORMAL_STATUS_CACHE, &[RESYNC]));
-        }
-        let i = self.status.pending.pop_front()?;
-        let mut r = Reply::report(method::NORMAL_STATUS_CACHE, &[ROW]);
-        self.status_row(
-            &mut r,
-            usize::from(i),
-            self.status
-                .generation
-                .wrapping_sub(self.status.pending.len() as u32),
-        );
         Some(r)
     }
     pub fn status_handle(&mut self, call: &Call<'_>, now: u32) -> Reply {
         match (call.service, call.body) {
             (service::REQUEST, []) => {
                 let mut r = call.ok(&[0, CAPACITY as u8, self.status.used]);
-                r.append(&self.status.generation.to_le_bytes());
+                r.append(&self.status.changes.generation.to_le_bytes());
                 r.append(&now.to_le_bytes());
                 r.append(&self.status.missed.to_le_bytes());
                 r.append(&self.status.probes.to_le_bytes());
-                r.append(&[u8::from(self.status.subscribed)]);
+                r.append(&[u8::from(self.status.changes.subscribed)]);
                 let used = self.store.pool().status_used();
                 r.append(&(used + self.store.pool().free() as u16).to_le_bytes());
                 r.append(&used.to_le_bytes());
@@ -601,15 +603,12 @@ impl Cache<'_> {
                 if let Some(i) = (usize::from(*cursor)..CAPACITY)
                     .find(|&i| self.status.offsets.get(i).is_some_and(|&s| s != 0))
                 {
-                    self.status_row(&mut r, i, self.status.generation);
+                    self.status_row(&mut r, i, self.status.changes.generation);
                 }
                 r
             }
             (service::UPDATE, [on @ 0..=1]) => {
-                self.status.subscribed = *on != 0;
-                if !self.status.subscribed {
-                    self.status.lost();
-                }
+                self.status.changes.subscribe(*on != 0);
                 call.ok(call.body)
             }
             _ => call.error(BridgeError::InvalidRequest),

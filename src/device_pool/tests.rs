@@ -9,7 +9,7 @@ fn exact_fit_and_failed_reservations_do_not_publish_partial_records() {
     pool.payload_mut()[..n].fill(0x41);
     pool.used = n as u16;
     assert_eq!(
-        pool.add_status(17, |dst| {
+        pool.add_status(pool.status_used(), 17, |dst| {
             dst.fill(0x12);
             None
         }),
@@ -17,7 +17,7 @@ fn exact_fit_and_failed_reservations_do_not_publish_partial_records() {
     );
     assert_eq!(pool.status_used(), 0);
     assert_eq!(
-        pool.add_status(17, |dst| {
+        pool.add_status(pool.status_used(), 17, |dst| {
             dst.fill(0x23);
             Some(())
         }),
@@ -28,7 +28,10 @@ fn exact_fit_and_failed_reservations_do_not_publish_partial_records() {
     assert_eq!(pool.free(), 0);
     assert_eq!(pool.push([1, 2, 4]), None);
     assert!(pool.admit(0, 1).is_none());
-    assert!(pool.add_status(1, |_| panic!("full")).is_none());
+    assert!(
+        pool.add_status(pool.status_used(), 1, |_| panic!("full"))
+            .is_none()
+    );
     assert!(pool.remove_status(16, 17).is_none());
     assert!(pool.remove_status(18, 17).is_none());
     assert!(pool.admit(PORT_COUNT, 0).is_none());
@@ -94,7 +97,7 @@ fn mixed_churn_preserves_every_live_byte_and_one_contiguous_gap() {
             6 => {
                 let size = 1 + random(73);
                 if pool.free() >= size {
-                    pool.add_status(size, |dst| {
+                    pool.add_status(pool.status_used(), size, |dst| {
                         dst.fill(value);
                         Some(())
                     })
@@ -142,7 +145,7 @@ fn mixed_churn_preserves_every_live_byte_and_one_contiguous_gap() {
         let space = pool.free();
         if space > 0 {
             let offset = pool
-                .add_status(space, |d| {
+                .add_status(pool.status_used(), space, |d| {
                     d.fill(0xca);
                     Some(())
                 })

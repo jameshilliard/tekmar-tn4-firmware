@@ -1,6 +1,6 @@
 //! Cache admission runs only in the foreground. Every reclaim step either
 //! frees bytes or consumes a distinct directory slot; never wait for bus I/O.
-use super::{Cache, SLOTS, TOMBSTONE};
+use super::{Cache, SLOTS, TOMBSTONE, status::Priority};
 use crate::device_pool::{BYTES, ROW};
 use crate::diagnostics::traffic::Traffic;
 use crate::inventory::{AddressMove, Device, Observation};
@@ -17,14 +17,25 @@ const _: () = {
 };
 
 impl Cache<'_> {
+    pub(super) fn refill_ready(&self) -> bool {
+        usize::from(self.state.used) < SLOTS && self.store.pool().free() >= super::MAX_DATA
+    }
+
     /// Discard individual observations without reporting a live peer as gone.
     /// Prefer suspect rows and retain identity, needed for subsequent repair.
-    fn evict_blocks(&mut self, bytes: usize, keep: Option<usize>) -> Option<()> {
+    fn evict_blocks(&mut self, bytes: usize, keep: Option<usize>, limit: Priority) -> usize {
         self.state.presence.need_space();
         let mut freed = 0;
         let mut count = 0;
         let start = usize::from(self.state.victim);
-        'classes: for class in 0..3 {
+        'classes: for class in [
+            Priority::Suspect,
+            Priority::Configuration,
+            Priority::Identity,
+        ] {
+            if class > limit {
+                break;
+            }
             for step in 0..SLOTS {
                 let i = (start + step) % SLOTS;
                 let k = self.store.keys[i];
@@ -32,9 +43,11 @@ impl Cache<'_> {
                     continue;
                 }
                 let priority = if k.block == [block::DEVICE_INFO, 0] {
-                    2
+                    Priority::Identity
+                } else if self.store.trusted(i) {
+                    Priority::Configuration
                 } else {
-                    u8::from(self.store.trusted(i))
+                    Priority::Suspect
                 };
                 if priority != class {
                     continue;
@@ -43,6 +56,10 @@ impl Cache<'_> {
                 if bytes > 0 && size == 0 {
                     continue;
                 }
+                self.state.presence.incomplete(k.endpoint());
+                self.remember_displaced(k);
+                self.invalidate_probe(k.endpoint());
+                self.state.changes.changed(i, true);
                 self.store.retire(i);
                 count += 1;
                 freed += size;
@@ -52,16 +69,19 @@ impl Cache<'_> {
                 }
             }
         }
-        self.retired(count);
+        if count != 0 {
+            self.store.reclaim();
+            self.state.used -= count;
+        }
         self.state.presence.reclaimed(count);
-        (count > 0 && freed >= bytes).then_some(())
+        freed
     }
 
     pub(super) fn block_slot(&mut self, key: super::Key) -> Option<usize> {
         if let Some(i) = self.store.locate(key) {
             return Some(i);
         }
-        self.evict_blocks(0, None)?;
+        self.evict_blocks(0, None, Priority::Identity);
         self.store.locate(key)
     }
 
@@ -79,14 +99,17 @@ impl Cache<'_> {
             }
             previous_deficit = missing;
             self.state.presence.need_space();
-            if self.store.inventory.traffic.reclaim_unowned() || self.evict_sample() {
+            if self.store.inventory.traffic.reclaim_unowned() {
                 continue;
             }
-            if usize::from(self.store.payload_used())
-                >= missing + keep.map_or(0, |i| self.store.value_len(i))
-            {
-                self.evict_blocks(missing, keep)?;
-                return (self.store.pool().free() >= bytes).then_some(());
+            let sample = self.status_victim();
+            let limit = sample.map_or(Priority::Identity, |(priority, _)| priority);
+            if self.evict_blocks(missing, keep, limit) >= missing {
+                break;
+            }
+            if let Some((_, i)) = sample {
+                self.evict_sample(i)?;
+                continue;
             }
             // Only possible with a pathologically large set of protected routes.
             if !self.store.inventory.traffic.reclaim_route() {

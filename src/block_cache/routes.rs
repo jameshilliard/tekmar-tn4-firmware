@@ -134,6 +134,7 @@ impl Routes {
             .find(|a| a.includes(path))
             .map_or(path, |a| a.home)
     }
+    #[inline(never)]
     pub(super) fn includes_port(&self, home: Endpoint, port: u8) -> bool {
         self.ports(home) & (1 << port) != 0
     }

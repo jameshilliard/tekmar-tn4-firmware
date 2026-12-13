@@ -57,6 +57,13 @@ not suppress independent verification. Busy lines and missing replies have
 no delivery deadline. The separate [block walk](block-cache.md) verifies
 retained configuration, including indexed instances.
 
+A capture gap prioritizes one bounded pass over suspect samples before
+continuing the regular sweep. I/O discovery is coalesced by endpoint;
+only a received report clears a sample's gap flag. Unqueryable values
+still need a broadcast. Changes on unrelated routes do not cancel queued
+reads. A topology change or loss on a confirmed alternate path invalidates
+affected requests before arbitration.
+
 After a peer's empty `3DF` network initialization, defer directed
 snowmelt reads for that peer for 40 seconds. The gateway tracks one
 settling controller per line and revisits skipped keys once at the end of
@@ -83,12 +90,12 @@ Up to eight snowmelt endpoint/address groups share path metadata, so each
 key's exact word fits in just its header. Further groups use regular
 records. Every key has its own observation time and capture-gap state.
 
-Under pressure, reclaim optional snowmelt keys outside `19..30` first,
+Under pressure, reclaim suspect samples, then optional snowmelt keys outside `19..30`,
 then unused or disabled I/O, active I/O, other operating values and finally
-network faults. Within each class, prefer suspect rows, then repeated
+network faults. Within each class, prefer repeated
 unchanged values, then older observations. Priority selects a victim, not
 an admission threshold: even a newly observed low-priority key can displace
-an existing sample. Reusing a slot triggers a resync. `evictions` counts
+an existing sample. A removal precedes reuse of the same slot. `evictions` counts
 reclaimed samples; `missed` counts rejected samples. Neither measures bus
 errors.
 
@@ -108,7 +115,7 @@ No directory operation transmits on tN4.
 | Request empty | `00 capacity:u8 used:u8 generation:u32 uptime_seconds:u32 missed:u32 transmitted_reads:u32 reporting:u8 payload_capacity:u16 payload_used:u16 evictions:u32 families[7]` |
 | Request `01 cursor:u8` | Echo of request, then the first occupied row at or after cursor. Echo alone ends the walk. Resume at slot + 1. |
 | Update `00` or `01` | Echo; disable/enable shared change reports. Do not disable on disconnect when other clients may share the link. |
-| Unsolicited Report | `01 row` for a changed value; `03` to discard the host directory and resnapshot. |
+| Unsolicited Report | `01 row` for a changed value; `04 slot:u16 generation:u32` for one removal (same format as the block directory); `03` to discard the host directory and resnapshot. |
 
 Byte usage includes headers. Capacity adds the currently free arena bytes. The seven
 one-byte slot counts sum to `used`, in order: snowmelt, I/O, air groups
@@ -130,7 +137,7 @@ a trace record: it has no capture direction, wire header priority, CRC or ACK.
 The timestamp is gateway uptime, not wall time.
 
 Subscribe before enumerating; reconcile deltas by generation modulo 2^32. A queue loss,
-retirement or superseded queued change can require a fresh snapshot. Check
+bulk retirement or superseded queued change can require a fresh snapshot. Check
 the directory generation for a lost final notification. Getting the snapshot
 does not reboot discovery, read the devices or require enabling frame trace.
 

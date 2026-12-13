@@ -1,6 +1,7 @@
 //! Volatile Normal-mode block evidence. Only peer reports establish values.
 use crate::tn4::{self, NODE_MASK, PORT_COUNT, block, message};
 use crate::trpc::{BridgeError, Call, Reply, method, service};
+mod changes;
 mod presence;
 mod pressure;
 mod routes;
@@ -12,7 +13,7 @@ pub use routes::Routes;
 pub use status::StatusCache;
 pub use storage::{Layout, Store, Values};
 
-pub const SLOTS: usize = 512;
+pub const SLOTS: usize = 1024;
 pub const INLINE: usize = 8; // one byte for each support-mask bit
 const MAX_DATA: usize = tn4::PAYLOAD_MASK as usize - 3; // block ID and mask
 const HISTORY: usize = 8;
@@ -22,7 +23,6 @@ const TOMBSTONE: u8 = 1; // occupied route codes start at 0x20
 const STATS: u8 = 0;
 const ROW: u8 = 1;
 const AUDIT: u8 = 2;
-const RESET: u8 = 3;
 
 #[derive(Clone, Copy, Default, PartialEq, Eq)]
 pub struct Key {
@@ -122,12 +122,10 @@ pub struct State {
     reads: [Read; PORT_COUNT],
     history: [Evidence; HISTORY],
     next: usize,
-    pub subscribed: bool,
-    pub reset_notice: bool,
+    changes: changes::Changes,
     used: u16,
     route_cursor: u16,
     victim: u16,
-    generation: u32,
     discoveries: u32,
     missed: u32,
     clean_ports: u8,
@@ -152,12 +150,10 @@ impl State {
             after: [0; INLINE],
         }; HISTORY],
         next: 0,
-        subscribed: false,
-        reset_notice: false,
+        changes: changes::Changes::EMPTY,
         used: 0,
         route_cursor: 0,
         victim: 0,
-        generation: 0,
         discoveries: 0,
         missed: 0,
         clean_ports: 0,
@@ -213,19 +209,17 @@ fn logical_change(
 }
 
 impl Cache<'_> {
-    fn changed(&mut self) {
-        self.state.generation = self.state.generation.wrapping_add(1);
-    }
     fn retired(&mut self, count: u16) {
         if count != 0 {
             self.store.reclaim();
             self.state.used -= count;
-            self.changed();
-            self.state.reset_notice = true;
+            self.state.changes.invalidated();
         }
     }
     fn forget(&mut self, port: u8, address: Option<(u8, u8)>) {
-        self.retire_where(|p, _, routes| {
+        self.invalidate_line(port);
+        self.forget_hints(port, address);
+        self.retire_where(&|p, _, routes| {
             address.is_none_or(|a| a == (p.subnet, p.node())) && routes.includes_port(p, port)
         });
         // A confirmed alias can retire the currently selected identity on another line.
@@ -269,12 +263,12 @@ impl Cache<'_> {
         self.state.reads.fill(Read::default());
         self.state.walks.fill(warm::Walk::EMPTY);
         self.state.clean_ports = 0;
-        self.state.reset_notice = true;
-        self.state.subscribed = false;
-        self.changed();
+        self.state.changes.subscribe(false);
+        self.state.changes.invalidated();
     }
 
     pub fn gap(&mut self, port: usize, ms: u32) {
+        self.invalidate_line(port as u8);
         self.status_gap(port);
         self.state.presence.gap(self.routes, port, ms);
         let Some(read) = self.state.reads.get_mut(port) else {
@@ -311,8 +305,11 @@ impl Cache<'_> {
         if !self.routes.confirm(home, via) {
             return;
         }
+        self.invalidate_probe(home);
+        self.invalidate_probe(via);
+        self.forget_hints(via.port(), Some((via.subnet, via.node())));
         // Samples from routes that were independent until now have no common ordering.
-        self.retire_where(|p, _, _| p == via || p == home);
+        self.retire_where(&|p, _, _| p == via || p == home);
         self.state.presence.merge(home, via);
         let mut removed = 0;
         for i in 0..SLOTS {
@@ -343,8 +340,7 @@ impl Cache<'_> {
             walk.invalidate();
         }
         if removed == 0 {
-            self.changed();
-            self.state.reset_notice = true;
+            self.state.changes.invalidated();
         }
     }
 
@@ -446,7 +442,6 @@ impl Cache<'_> {
                 message::MASTER_PRESENT | message::TAKING_ADDRESS | message::BLOCK_REPORT
             )
             && self.heard(path, false)
-            && status::eligible(method)
         {
             self.observe_status(
                 self.routes.resolve(path),
@@ -676,7 +671,8 @@ impl Cache<'_> {
         if !exists {
             self.state.used += 1;
         }
-        self.changed();
+        self.invalidate_probe(key.endpoint());
+        self.state.changes.changed(i, false);
         if let Some(e) = evidence {
             *self.state.history.get_mut(self.state.next)? = e;
             self.state.next = (self.state.next + 1) % HISTORY;
@@ -686,13 +682,13 @@ impl Cache<'_> {
     }
 
     #[inline(never)]
-    pub fn row(&self, mut reply: Reply, i: usize) -> Reply {
+    fn row(&self, mut reply: Reply, i: usize, generation: u32) -> Reply {
         if let Some(k) = self.store.keys.get(i)
             && k.route > TOMBSTONE
             && let Some((mask, body, _)) = self.store.value(i)
         {
             reply.append(&(i as u16).to_le_bytes());
-            reply.append(&self.state.generation.to_le_bytes());
+            reply.append(&generation.to_le_bytes());
             reply.append(&k.address());
             reply.append(&[mask]);
             reply.append(body);
@@ -700,11 +696,23 @@ impl Cache<'_> {
         reply
     }
 
-    pub fn notify(&self, i: usize) -> Reply {
-        self.row(Reply::report(method::NORMAL_BLOCK_CACHE, &[ROW]), i)
+    #[cfg(test)]
+    fn notify(&self, i: usize) -> Reply {
+        self.row(
+            Reply::report(method::NORMAL_BLOCK_CACHE, &[ROW]),
+            i,
+            self.state.changes.generation,
+        )
     }
-    pub fn reset_report(&self) -> Reply {
-        Reply::report(method::NORMAL_BLOCK_CACHE, &[RESET])
+    pub fn block_report(&mut self) -> Option<Reply> {
+        let (reply, row) = self.state.changes.next(method::NORMAL_BLOCK_CACHE)?;
+        Some(match row {
+            Some((i, generation)) => self.row(reply, i, generation),
+            None => reply,
+        })
+    }
+    pub fn block_lost(&mut self) {
+        self.state.changes.lost();
     }
     #[inline(never)]
     pub fn handle(&mut self, call: &Call<'_>) -> Reply {
@@ -715,7 +723,7 @@ impl Cache<'_> {
                     r.append(&n.to_le_bytes());
                 }
                 for n in [
-                    self.state.generation,
+                    self.state.changes.generation,
                     self.state.missed,
                     self.state.discoveries,
                 ] {
@@ -724,7 +732,10 @@ impl Cache<'_> {
                 r.append(&[HISTORY as u8]);
                 r.append(&(self.store.pool().capacity() as u16).to_le_bytes());
                 r.append(&self.store.payload_used().to_le_bytes());
-                r.append(&[self.routes.groups(), u8::from(self.state.subscribed)]);
+                r.append(&[
+                    self.routes.groups(),
+                    u8::from(self.state.changes.subscribed),
+                ]);
                 r
             }
             (service::REQUEST, [ROW, a, b]) => {
@@ -733,7 +744,7 @@ impl Cache<'_> {
                 while self.store.keys.get(i).is_some_and(|s| s.route <= TOMBSTONE) {
                     i += 1;
                 }
-                self.row(call.ok(call.body), i)
+                self.row(call.ok(call.body), i, self.state.changes.generation)
             }
             (service::REQUEST, [AUDIT, age]) if usize::from(*age) < HISTORY => {
                 let mut r = call.ok(call.body);
@@ -753,7 +764,7 @@ impl Cache<'_> {
                 r
             }
             (service::UPDATE, [on @ 0..=1]) => {
-                self.state.subscribed = *on != 0;
+                self.state.changes.subscribe(*on != 0);
                 call.ok(call.body)
             }
             _ => call.error(BridgeError::InvalidRequest),
@@ -917,12 +928,19 @@ mod tests {
             for n in 0..SLOTS {
                 assert!(put(c, 0x100 + n as u16, 1).is_some());
             }
+            c.state.changes.subscribe(true);
+            c.state.changes.generation = u32::MAX;
             let slot = put(c, 0xf100, 2).unwrap();
             assert_eq!((usize::from(c.state.used), c.state.missed), (SLOTS, 0));
-            assert!(c.state.reset_notice);
+            assert!(!c.state.changes.resync);
+            let tombstone = c.block_report().unwrap();
+            assert_eq!(&tombstone.payload()[5..], &[4, 0, 0, 0, 0, 0, 0]);
+            let change = c.block_report().unwrap();
+            assert_eq!(&change.payload()[5..12], &[1, 0, 0, 1, 0, 0, 0]);
+            assert!(c.block_report().is_none());
             assert_eq!(&c.notify(slot).payload()[15..], &[0, 0xf1, 1, 42]);
             c.forget(0, Some((1, 1)));
-            assert!(c.state.reset_notice);
+            assert!(c.state.changes.resync);
             assert!(put(c, 0xf100, 2).is_none());
             assert_eq!(c.state.used, 1);
             assert!(put(c, 0x100, 1).is_some());
