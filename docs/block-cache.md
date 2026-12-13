@@ -138,8 +138,13 @@ Reclamation marks the owner incomplete. Once there is a spare slot and
 space for a maximum block, maintenance revisits one peer at a time to
 repair missing catalog entries or reacquire identity. The verification
 cursor also retains one displaced key per line, including its selector,
-for a directed read even outside the catalog. Additional noncatalog keys
-can require a new report or an explicit read. No eviction waits for a reply.
+for a directed read even outside the catalog. A quiet peer, preempted
+read or incomplete transmission does not consume that hint. Completed
+reads without an observed value back off for 1, 2, 4, 8 and then 15 minutes
+between attempts while the normal rotation continues. A matching cached
+row, route retirement or a newer displacement supersedes the hint.
+Additional noncatalog keys can require a new report or an explicit read.
+No eviction waits for a reply.
 A missing row is unknown, not a zero or proof the device has gone away.
 See [presence](presence.md#checking-a-quiet-peer) for peer retirement.
 

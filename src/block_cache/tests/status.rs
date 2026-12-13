@@ -541,11 +541,98 @@ fn gap_prioritizes_one_discovery_per_peer_before_routine_verification() {
         for ms in (126000..150000).step_by(8) {
             if let Some(r) = c.next_status_probe(0, ms) {
                 assert_eq!(r, Request::new(0, &[0x1f, 0x60, 0, 2, 1, 2]).unwrap());
+                c.status_probe_sent(0, ms);
                 count += 1;
             }
         }
         assert_eq!(count, 1);
         assert!(rows(c).iter().all(|r| r[8] == 1));
+    });
+}
+
+#[test]
+fn cancelled_io_repair_requalifies_before_the_ordinary_sweep_resumes() {
+    check(|c| {
+        observe(c, 0, 0x2e7, &id(107201, 1234), 65);
+        observe(c, 0, 0x1f5, &[1, 2, 0, 5, 0, 0, 0, 0, 0, 0, 1, 0, 0], 65);
+        for ms in (65_000..125_000).step_by(8) {
+            if c.next_status_probe(0, ms).is_some() {
+                c.status_probe_sent(0, ms);
+            }
+        }
+        c.gap(0, 126_000);
+        let discovery = Request::new(0, &[0x1f, 0x60, 0, 2, 1, 2]).unwrap();
+        for ms in [126_000, 128_000, 130_000] {
+            assert_eq!(c.next_status_probe(0, ms), Some(discovery.clone()));
+            if ms == 130_000 {
+                c.status_probe_sent(0, ms);
+            } else {
+                if ms == 128_000 {
+                    c.invalidate_probe(Endpoint::at(0, 1, 2));
+                }
+                c.status_probe_cancelled(0);
+                assert!(!c.status_probe_current(0));
+            }
+        }
+        assert!(
+            (132_000..150_000)
+                .step_by(8)
+                .all(|ms| c.next_status_probe(0, ms).is_none())
+        );
+        assert_eq!(rows(c)[0][8], 1); // TX alone is not evidence of fresh data.
+    });
+}
+
+#[test]
+fn returning_peer_prioritizes_only_its_old_samples_until_reconfirmed() {
+    check(|c| {
+        let rh = [0, 0, 40, 1, 5, 40];
+        let snow = [9, 1, 0x22, 42, 0];
+        observe(c, 0, 0x323, &rh, 1);
+        observe(c, 0, 0x17e, &snow, 1);
+        c.observe(0, &frame(0x323, 3, &rh), 2_000, false);
+        observe(c, 0, 0x2e7, &id(107201, 1234), 170);
+        let flags = |c: &mut Cache| rows(c).iter().map(|r| r[8]).collect::<std::vec::Vec<_>>();
+        assert_eq!(flags(c), [4, 4, 0]);
+        let first = c.next_status_probe(0, 170_000).unwrap();
+        assert_eq!(
+            &Sender::new(&first, 0, Mode::Normal).body()[..2],
+            &[0x32, 0x20]
+        );
+        c.status_probe_sent(0, 170_000);
+        let second = c.next_status_probe(0, 172_000).unwrap();
+        assert_eq!(
+            &Sender::new(&second, 0, Mode::Normal).body()[4..],
+            &[1, 1, 0x22]
+        );
+        c.status_probe_sent(0, 172_000);
+        assert_eq!(flags(c), [4, 4, 0]);
+        observe(c, 0, 0x323, &rh, 173);
+        assert_eq!(flags(c), [0, 4, 0]);
+        c.gap(0, 174_000);
+        assert_eq!(flags(c), [1, 5, 1]);
+        observe(c, 0, 0x17e, &snow, 175);
+        assert_eq!(flags(c), [1, 0, 1]);
+    });
+}
+
+#[test]
+fn a_second_return_can_repair_an_earlier_slot_during_the_same_pass() {
+    check(|c| {
+        let rh = [0, 0, 40, 1, 5, 40];
+        observe(c, 0, 0x323, &rh, 1);
+        c.observe(0, &frame(0x323, 3, &rh), 1_000, false);
+        c.presence_time(165);
+        c.observe(0, &frame(0x2e7, 3, &id(107201, 1234)), 165_000, false);
+        let first = c.next_status_probe(0, 165_100).unwrap();
+        assert_eq!(Sender::new(&first, 0, Mode::Normal).body()[9], 8);
+        c.status_probe_sent(0, 165_100);
+        c.observe(0, &frame(0x323, 3, &rh), 165_200, false);
+        observe(c, 0, 0x2e7, &id(107201, 1234), 166);
+        let second = c.next_status_probe(0, 167_100).unwrap();
+        assert_eq!(Sender::new(&second, 0, Mode::Normal).body()[9], 4);
+        c.status_probe_cancelled(0);
+        assert_eq!(c.next_status_probe(0, 169_100), Some(second));
     });
 }
 

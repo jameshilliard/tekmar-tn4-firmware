@@ -3,7 +3,7 @@ use super::{
     CAPACITY, VACANT,
     reports::{IO_CHANGE, IO_DISCOVERY, IO_REPLY},
 };
-use crate::block_cache::{Cache, Endpoint, Key, SLOTS, TOMBSTONE};
+use crate::block_cache::{Cache, Endpoint, Key, SLOTS, TOMBSTONE, warm::REPAIR_DELAYS_MS};
 use crate::inventory::DEVICE_TTL_SECONDS;
 use crate::normal_read::Query;
 use crate::tn4::{
@@ -58,6 +58,31 @@ const DEVICE_START: usize = STAGE_START + SLOTS;
 const OBSERVED_START: usize = DEVICE_START + 2 * SLOTS;
 const END: usize = OBSERVED_START + CAPACITY;
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum BlockPace {
+    Startup,
+    Scanning,
+    Spaced,
+}
+
+#[derive(Clone, Copy)]
+enum Pending {
+    Idle,
+    Read(Endpoint),
+    Repair(Endpoint),
+    IoRepair(Endpoint),
+    Refill(Endpoint),
+}
+
+impl Pending {
+    fn owner(self) -> Option<Endpoint> {
+        match self {
+            Self::Idle => None,
+            Self::Read(p) | Self::Repair(p) | Self::IoRepair(p) | Self::Refill(p) => Some(p),
+        }
+    }
+}
+
 #[derive(Clone, Copy)]
 pub(super) struct Walk {
     cursor: u16,
@@ -65,12 +90,14 @@ pub(super) struct Walk {
     last: u32,
     delay: u32,
     block_last: u32,
-    block_delay: u32,
-    queued: Option<Endpoint>,
-    repair: u16,
+    block_pace: BlockPace,
+    queued: Pending,
+    repair: u8,
     resume_wait: bool,
     wait_start: u32,
     displaced: Option<Key>,
+    refill_sent: u32,
+    refill_step: u8,
     init_at: u32,
     initializing: Endpoint,
     postponed: u16,
@@ -84,18 +111,37 @@ impl Walk {
         last: 0,
         delay: 0,
         block_last: 0,
-        block_delay: 0,
-        queued: None,
+        block_pace: BlockPace::Startup,
+        queued: Pending::Idle,
         repair: 0,
         resume_wait: false,
         wait_start: 0,
         displaced: None,
+        refill_sent: 0,
+        refill_step: 0,
         init_at: 0,
         initializing: VACANT,
         postponed: 0,
         snow_only: false,
         stage_candidate: 0,
     };
+
+    fn cancel(&mut self) {
+        if matches!(self.queued, Pending::IoRepair(_) | Pending::Repair(_)) {
+            // Requalify the sample, not a possibly obsolete request body.
+            self.repair = self.repair.saturating_add(1);
+        }
+        self.queued = Pending::Idle;
+    }
+
+    fn refill_due(&self, ms: u32) -> bool {
+        let Some(step) = self.refill_step.checked_sub(1) else {
+            return true;
+        };
+        REPAIR_DELAYS_MS
+            .get(usize::from(step))
+            .is_some_and(|&delay| ms.wrapping_sub(self.refill_sent) >= delay)
+    }
 }
 
 impl Cache<'_> {
@@ -121,7 +167,7 @@ impl Cache<'_> {
         w.init_at = ms;
         w.initializing = path;
         // A read still queued at the arbitration boundary must requalify.
-        w.queued = None;
+        w.cancel();
     }
 
     fn supported_byte(&self, path: Endpoint, block: u8) -> Option<u8> {
@@ -228,15 +274,22 @@ impl Cache<'_> {
     }
     // Measured keys outside the model table are also readable by their observed
     // role/number. Elect the first slot of each bounded batch, not a query per key.
-    fn observed_snow(&self, i: usize, path: Endpoint, address: u8) -> Option<Request> {
-        let profile = self
-            .snow_profile(path)
+    fn observed_snow(
+        &self,
+        i: usize,
+        path: Endpoint,
+        address: u8,
+        repair: bool,
+    ) -> Option<Request> {
+        let profile = (!repair)
+            .then(|| self.snow_profile(path))
+            .flatten()
             .filter(|(a, _)| *a == address)
             .map_or(&[][..], |p| p.1);
         let mut ordinal = 0;
         let mut keys = heapless::Vec::<u8, SNOW_BATCH>::new();
         for (j, s) in self.samples() {
-            if s.id() != snowmelt::REPORT || self.path(s) != path {
+            if s.id() != snowmelt::REPORT || self.path(s) != path || (repair && !s.suspect()) {
                 continue;
             }
             let Some([a, 1, k, _, _]) = self.snow(s) else {
@@ -320,7 +373,7 @@ impl Cache<'_> {
             if !super::measured_key(key) || !self.snow_ready(p, i + OBSERVED_START, ms) {
                 return None;
             }
-            return self.observed_snow(i, p, address);
+            return self.observed_snow(i, p, address, false);
         }
         if snow_only {
             return None;
@@ -347,9 +400,9 @@ impl Cache<'_> {
     #[inline(never)]
     pub(in crate::block_cache) fn invalidate_probe(&mut self, path: Endpoint) {
         if let Some(w) = self.status.walks.get_mut(usize::from(path.port()))
-            && w.queued == Some(path)
+            && w.queued.owner() == Some(path)
         {
-            w.queued = None;
+            w.cancel();
         }
     }
 
@@ -357,9 +410,10 @@ impl Cache<'_> {
         for (i, w) in self.status.walks.iter_mut().enumerate() {
             if i == usize::from(port)
                 || w.queued
+                    .owner()
                     .is_some_and(|p| p != VACANT && self.routes.includes_port(p, port))
             {
-                w.queued = None;
+                w.cancel();
             }
         }
     }
@@ -371,6 +425,10 @@ impl Cache<'_> {
             && let Some(w) = self.status.walks.get_mut(usize::from(key.port()))
         {
             w.displaced = Some(key);
+            w.refill_step = 0;
+            if matches!(w.queued, Pending::Refill(_)) {
+                w.cancel();
+            }
         }
     }
 
@@ -385,11 +443,10 @@ impl Cache<'_> {
         }
     }
 
-    pub(super) fn prioritize(&mut self, path: Endpoint) {
+    pub(super) fn prioritize(&mut self, path: Endpoint, slot: usize) {
         if let Some(w) = self.status.walks.get_mut(usize::from(path.port())) {
-            if w.repair == 0 {
-                w.repair = CAPACITY as u16;
-            }
+            // A later invalidation can precede the current cursor.
+            w.repair = w.repair.max((CAPACITY - slot) as u8);
             if w.delay == VERIFY_MS {
                 w.resume_wait = true;
                 w.wait_start = w.last;
@@ -413,7 +470,7 @@ impl Cache<'_> {
 
     // Spend one slice on suspect values before resuming the ordinary cursor.
     // One discovery per peer also repairs channel names and inactive entries.
-    fn repair_status(&mut self, port: usize, i: usize, ms: u32) -> Option<Request> {
+    fn repair_status(&mut self, port: usize, i: usize, ms: u32) -> Option<(Request, Pending)> {
         let s = self.sample(i)?;
         let path = self.path(s);
         if !s.suspect()
@@ -423,21 +480,34 @@ impl Cache<'_> {
             return None;
         }
         if super::kind(s.id()) == IO_REPLY && self.entry(Key::identity(path)).is_some() {
-            if !self.state.presence.take_io(path) {
+            if !self.state.presence.needs_io(path) {
                 return None;
             }
-            return Request::gateway_class_zero(
+            let req = Request::gateway_class_zero(
                 path.port(),
                 StatusService::IoDiscovery as u32,
                 &[path.subnet, path.node()],
-            );
+            )?;
+            return Some((req, Pending::IoRepair(path)));
         }
-        self.status_request(port, OBSERVED_START + i, ms)
+        let req = if s.id() == message::RH_REPORT {
+            Self::humidity_request(path)
+        } else if let Some([address, _, _, ..]) = self.snow(s) {
+            if !self.snow_ready(path, OBSERVED_START + i, ms) {
+                return None;
+            }
+            self.observed_snow(i, path, address, true)
+        } else if let Some(service) = LINE.iter().position(|k| k.report() == s.id()) {
+            self.status_request(port, service, ms)
+        } else {
+            self.status_request(port, OBSERVED_START + i, ms)
+        }?;
+        Some((req, Pending::Repair(path)))
     }
     pub fn next_status_probe(&mut self, port: usize, ms: u32) -> Option<Request> {
         let w = self.status.walks.get_mut(port)?;
         if ms.wrapping_sub(w.last) < if w.delay == 0 { STARTUP_MS } else { w.delay }
-            || (w.block_delay == BLOCK_SPACING_MS
+            || (w.block_pace == BlockPace::Spaced
                 && ms.wrapping_sub(w.block_last) < REQUEST_SPACING_MS)
         {
             return None;
@@ -458,10 +528,9 @@ impl Cache<'_> {
         if w.repair != 0 && !w.snow_only {
             let i = CAPACITY - usize::from(w.repair);
             w.repair -= 1;
-            let req = self.repair_status(port, i, ms)?;
-            let owner = self.probe_owner(OBSERVED_START + i)?;
+            let (req, pending) = self.repair_status(port, i, ms)?;
             let w = self.status.walks.get_mut(port)?;
-            w.queued = Some(owner);
+            w.queued = pending;
             w.delay = REQUEST_SPACING_MS;
             return Some(req);
         }
@@ -494,7 +563,7 @@ impl Cache<'_> {
                     w.delay = w.delay.max(REQUEST_SPACING_MS);
                 }
                 let owner = self.probe_owner(i)?;
-                self.status.walks.get_mut(port)?.queued = Some(owner);
+                self.status.walks.get_mut(port)?.queued = Pending::Read(owner);
                 return Some(req);
             }
             // Never walk multiple variable-cost status rows in a slice.
@@ -506,9 +575,11 @@ impl Cache<'_> {
     }
 
     pub fn status_probe_cancelled(&mut self, port: usize) {
-        if let Some(w) = self.status.walks.get_mut(port)
-            && w.stage_candidate != 0
-        {
+        let Some(w) = self.status.walks.get_mut(port) else {
+            return;
+        };
+        w.cancel();
+        if w.stage_candidate != 0 {
             // Never drove SOF. Give the remaining eligible nodes a turn.
             w.cursor = w.stage_candidate + 1;
             w.stage_candidate = 0;
@@ -526,28 +597,33 @@ impl Cache<'_> {
             return None;
         }
         let w = self.status.walks.get_mut(port)?;
-        if ms.wrapping_sub(w.block_last)
-            < if w.block_delay == 0 {
-                BLOCK_START_MS
-            } else {
-                w.block_delay
-            }
+        let delay = match w.block_pace {
+            BlockPace::Startup => BLOCK_START_MS,
+            BlockPace::Scanning => SLOT_MS,
+            BlockPace::Spaced => BLOCK_SPACING_MS,
+        };
+        if ms.wrapping_sub(w.block_last) < delay
             || ms.wrapping_sub(w.last) < REQUEST_SPACING_MS && w.delay == REQUEST_SPACING_MS
         {
             return None;
         }
         w.block_last = ms;
-        w.block_delay = SLOT_MS;
+        w.block_pace = BlockPace::Scanning;
         if !self.line_active(port, ms) {
             return None;
         }
         let refill = self.refill_ready();
         let w = self.status.walks.get_mut(port)?;
-        let key = if refill && let Some(k) = w.displaced.take() {
+        let (key, pending) = if refill
+            && let Some(k) = w.displaced
+            && w.refill_due(ms)
+            && self.state.presence.recently_heard(k.endpoint())
+        {
             if self.entry(k).is_some() {
+                self.status.walks.get_mut(port)?.displaced = None;
                 return None;
             }
-            k
+            (k, Pending::Refill(k.endpoint()))
         } else {
             let i = usize::from(w.block_cursor);
             w.block_cursor = (w.block_cursor + 1) % SLOTS as u16;
@@ -559,7 +635,7 @@ impl Cache<'_> {
             {
                 return None;
             }
-            k
+            (k, Pending::Read(k.endpoint()))
         };
         if !self.state.presence.recently_heard(key.endpoint()) {
             return None;
@@ -572,22 +648,39 @@ impl Cache<'_> {
             key.instance,
         )?
         .background_frame(port as u8)?;
-        self.status.walks.get_mut(port)?.block_delay = BLOCK_SPACING_MS;
-        self.status.walks.get_mut(port)?.queued = Some(key.endpoint());
+        let w = self.status.walks.get_mut(port)?;
+        w.block_pace = BlockPace::Spaced;
+        w.queued = pending;
         Some(req)
     }
     pub fn status_probe_current(&self, port: usize) -> bool {
         self.status
             .walks
             .get(port)
-            .is_some_and(|w| w.queued.is_some())
+            .is_some_and(|w| w.queued.owner().is_some())
+    }
+    pub fn block_verify_sent(&mut self, port: usize, ms: u32) {
+        if let Some(w) = self.status.walks.get_mut(port) {
+            if matches!(w.queued, Pending::Refill(_)) {
+                w.refill_sent = ms;
+                w.refill_step = w
+                    .refill_step
+                    .saturating_add(1)
+                    .min(REPAIR_DELAYS_MS.len() as u8);
+            }
+            w.queued = Pending::Idle;
+        }
     }
     pub fn status_probe_sent(&mut self, port: usize, ms: u32) {
         self.status.probes = self.status.probes.saturating_add(1);
-        if let Some(w) = self.status.walks.get_mut(port)
-            && w.stage_candidate != 0
-        {
-            w.last = ms;
+        if let Some(w) = self.status.walks.get_mut(port) {
+            if let Pending::IoRepair(path) = w.queued {
+                self.state.presence.io_sent(path);
+            }
+            w.queued = Pending::Idle;
+            if w.stage_candidate != 0 {
+                w.last = ms;
+            }
         }
     }
 }

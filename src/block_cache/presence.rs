@@ -203,13 +203,15 @@ impl Directory {
             *f |= REPAIR_IO;
         }
     }
-    pub(super) fn take_io(&mut self, path: Endpoint) -> bool {
-        let Some(f) = self.index(path).and_then(|i| self.flags.get_mut(i)) else {
-            return false;
-        };
-        let needed = *f & REPAIR_IO != 0;
-        *f &= !REPAIR_IO;
-        needed
+    pub(super) fn needs_io(&self, path: Endpoint) -> bool {
+        self.index(path)
+            .and_then(|i| self.flags.get(i))
+            .is_some_and(|f| f & REPAIR_IO != 0)
+    }
+    pub(super) fn io_sent(&mut self, path: Endpoint) {
+        if let Some(f) = self.index(path).and_then(|i| self.flags.get_mut(i)) {
+            *f &= !REPAIR_IO;
+        }
     }
     // Revisit one owner per maintenance tick, not one timer per evicted row.
     fn refill_peer(&mut self) -> Option<Endpoint> {
@@ -403,6 +405,7 @@ impl Cache<'_> {
             if kind == RETURNED {
                 // A peer may have changed while disconnected without generating a line fault.
                 let ms = p.now.wrapping_mul(1000);
+                self.status_returned(ep);
                 for slot in 0..SLOTS {
                     if self.store.keys[slot].endpoint() == ep {
                         self.repair_row(slot, ms);

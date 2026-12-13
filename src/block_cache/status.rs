@@ -16,14 +16,18 @@ const VACANT: Endpoint = Endpoint {
     route: 0,
     subnet: 0,
 };
-const SUSPECT: u16 = 1 << 15;
+const CAPTURE_GAP: u16 = 1 << 15;
 const INLINE_SNOW: u16 = 1 << 14;
 const IO_METADATA: u16 = 1 << 13;
 const UNCHANGED: u16 = 1 << 12;
+const BEFORE_RETURN: u16 = 1 << 11;
+const SUSPECT: u16 = CAPTURE_GAP | BEFORE_RETURN;
 const KEY_BITS: u32 = 8;
 const GROUP_MASK: u16 = 7;
 const PATH_LEN: usize = 2;
+const GAP_FLAG: u8 = 1;
 const IO_META_FLAG: u8 = 2;
+const BEFORE_RETURN_FLAG: u8 = 4;
 const IO_ADDRESS: usize = 3;
 const IO_LABEL_END: usize = 10;
 const _: () = assert!(PAYLOAD_MASK <= 63 && GROUPS <= GROUP_MASK as usize + 1);
@@ -292,20 +296,32 @@ impl Cache<'_> {
     }
 
     pub(super) fn status_gap(&mut self, port: usize) {
+        self.mark_status(CAPTURE_GAP, &|p, routes| {
+            routes.includes_port(p, port as u8)
+        });
+    }
+
+    pub(super) fn status_returned(&mut self, path: Endpoint) {
+        self.mark_status(BEFORE_RETURN, &|p, _| p == path);
+    }
+
+    fn mark_status(&mut self, reason: u16, affected: &dyn Fn(Endpoint, &super::Routes) -> bool) {
         let mut changed = false;
         for i in 0..CAPACITY {
             if let Some(mut s) = self.sample(i)
-                && !s.suspect()
-                && self.routes.includes_port(self.path(s), port as u8)
+                && (reason == BEFORE_RETURN || s.tag & reason == 0)
+                && affected(self.path(s), self.routes)
             {
-                s.tag |= SUSPECT;
-                self.write_header(s);
+                if s.tag & reason == 0 {
+                    s.tag |= reason;
+                    self.write_header(s);
+                    changed = true;
+                }
                 let path = self.path(s);
                 if kind(s.id()) == reports::IO_REPLY {
                     self.state.presence.mark_io(path);
                 }
-                self.prioritize(path);
-                changed = true;
+                self.prioritize(path, i);
             }
         }
         if changed {
@@ -553,17 +569,10 @@ impl Cache<'_> {
         reply.append(&[slot as u8]);
         reply.append(&generation.to_le_bytes());
         reply.append(&s.seen.to_le_bytes());
-        let meta = if s.tag & IO_METADATA != 0 {
-            IO_META_FLAG
-        } else {
-            0
-        };
-        reply.append(&[
-            u8::from(s.suspect()) | meta,
-            path.port(),
-            path.subnet,
-            path.node(),
-        ]);
+        let flags = (u8::from(s.tag & CAPTURE_GAP != 0) * GAP_FLAG)
+            | (u8::from(s.tag & IO_METADATA != 0) * IO_META_FLAG)
+            | (u8::from(s.tag & BEFORE_RETURN != 0) * BEFORE_RETURN_FLAG);
+        reply.append(&[flags, path.port(), path.subnet, path.node()]);
         reply.append(&(s.id() as u16).to_le_bytes());
         if let Some(data) = self.snow(s) {
             reply.append(&data);

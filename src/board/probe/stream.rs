@@ -655,6 +655,12 @@ pub(crate) async fn run(resources: BootResources) -> ! {
                         {
                             cache.status_probe_sent(p, time.millis)
                         }
+                        NormalTx::StatusProbe => cache.status_probe_cancelled(p),
+                        NormalTx::BlockVerify
+                            if matches!(result, Outcome::Ack | Outcome::NoAck) =>
+                        {
+                            cache.block_verify_sent(p, time.millis)
+                        }
                         NormalTx::HostOperation => reads[p].sent(result, time.millis),
                         NormalTx::Discovery(probe) => cache
                             .store
@@ -877,6 +883,9 @@ pub(crate) async fn run(resources: BootResources) -> ! {
                                         line.set(None);
                                         if let NormalTx::Probe(probe) = owner[p] {
                                             cache.store.inventory.defer_probe(probe, seconds);
+                                        }
+                                        if matches!(owner[p], NormalTx::StatusProbe) {
+                                            cache.status_probe_cancelled(p);
                                         }
                                         owner[p] = NormalTx::Idle;
                                     }

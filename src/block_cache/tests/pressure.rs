@@ -202,6 +202,43 @@ fn freed_capacity_repairs_the_displaced_instance_and_reopens_the_owner_catalog()
 }
 
 #[test]
+fn displaced_selector_survives_silence_preemption_and_unanswered_reads() {
+    check(|c| {
+        let key = Key {
+            block: [0x44, 0],
+            instance: 129,
+            ..Key::identity(Endpoint::at(0, 1, 2))
+        };
+        c.remember_displaced(key);
+        c.presence_time(185);
+        let heartbeat = |node| frame(message::SETPOINT_STATUS, node, &[]);
+        c.observe(0, &heartbeat(3), 185_000, false);
+        // Active line, but the displaced row belongs to a quiet peer.
+        assert!(c.next_block_verify(0, 185_001).is_none());
+        c.observe(0, &heartbeat(2), 185_010, false);
+        let first = c.next_block_verify(0, 185_018).unwrap();
+        c.invalidate_probe(key.endpoint());
+        assert!(!c.status_probe_current(0));
+        assert_eq!(c.next_block_verify(0, 197_018), Some(first.clone()));
+        c.block_verify_sent(0, 197_100);
+        assert!(c.next_block_verify(0, 257_090).is_none());
+        assert_eq!(c.next_block_verify(0, 257_100), Some(first.clone()));
+        c.block_verify_sent(0, 257_200);
+        c.presence_time(377);
+        c.observe(0, &heartbeat(3), 377_001, false);
+        assert!(c.next_block_verify(0, 377_190).is_none());
+        assert!(c.next_block_verify(0, 377_200).is_none());
+        c.observe(0, &heartbeat(2), 378_000, false);
+        assert_eq!(c.next_block_verify(0, 378_010), Some(first));
+        c.block_verify_sent(0, 378_100);
+        c.forget(0, Some((1, 2)));
+        c.presence_time(619);
+        c.observe(0, &heartbeat(2), 619_000, false);
+        assert!(c.next_block_verify(0, 619_010).is_none());
+    });
+}
+
+#[test]
 fn sustained_slot_pressure_and_repeated_port_retirement_preserve_every_survivor() {
     check(|c| {
         for cycle in 0..4 {

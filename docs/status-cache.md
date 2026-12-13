@@ -57,9 +57,12 @@ not suppress independent verification. Busy lines and missing replies have
 no delivery deadline. The separate [block walk](block-cache.md) verifies
 retained configuration, including indexed instances.
 
-A capture gap prioritizes one bounded pass over suspect samples before
-continuing the regular sweep. I/O discovery is coalesced by endpoint;
-only a received report clears a sample's gap flag. Unqueryable values
+A capture gap or a [return after silence](presence.md) prioritizes a
+bounded pass over affected samples before continuing the regular sweep.
+A return affects that peer only, including its confirmed alternate paths.
+I/O discovery is coalesced by endpoint. Cancelled repairs are requalified
+on a later turn; a completed request consumes the discovery turn, but
+only a received report clears that sample's flags. Unqueryable values
 still need a broadcast. Changes on unrelated routes do not cancel queued
 reads. A topology change or loss on a confirmed alternate path invalidates
 affected requests before arbitration.
@@ -129,8 +132,10 @@ peer's payload. Bit 0 of flags marks a capture gap. Bit 1 means the last
 seven bytes are **not** part of the peer payload: they contain a retained
 channel count and six label bytes from `1F5`, only for `1F2` or `1F3`.
 Keep the latest report ID and any extension. Do not carry metadata
-across a type change or capture gap, or if the combined size would
-exceed 63 bytes. Other flag bits are reserved.
+across a type change, capture gap or return, or if the combined size
+would exceed 63 bytes. Bit 2 marks an observation predating a peer's
+return after silence. It can coexist with bit 0; neither means that a
+device was proven disconnected. Other flag bits are reserved.
 
 The path can be a verified canonical route. A row is **not**
 a trace record: it has no capture direction, wire header priority, CRC or ACK.

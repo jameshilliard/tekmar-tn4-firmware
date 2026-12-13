@@ -13,8 +13,11 @@ recognized identity drives the [block warmup](block-cache.md#startup-acquisition
 
 After more than 150 seconds without attributable RX, the next observation
 is a **return**, not a new device. The interval is a reporting convention,
-not evidence of a disconnect. Returning peers have their cached values
-marked for read-only verification. Address moves, conflicting identities,
+not evidence of a disconnect. Returning peers have their blocks marked
+for internal read-only verification. Operating samples from before the
+return are flagged separately from capture loss, and eligible reads
+get priority. The returning frame can immediately reconfirm its own value,
+but not unrelated values. Address moves, conflicting identities,
 topology changes and actual mode changes invalidate obsolete entries
 directly. A reset starts a new directory.
 
@@ -38,6 +41,10 @@ window. A link ACK or no ACK means the request finished, not that the
 peer answered. Incomplete transmissions do not count. A known capture gap
 on a relevant route resets the evidence; peer RX on any confirmed route
 cancels verification.
+
+A missing response to one configuration read does not establish absence.
+Keep the last observed bytes while verifying the peer. There is no
+per-block expiration timer.
 
 After two unanswered windows the gateway retires the logical device:
 identity and other blocks, operating samples, presence, aliases and their

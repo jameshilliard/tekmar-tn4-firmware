@@ -13,7 +13,7 @@ const READ_SPACING_MS: u32 = 250;
 const PEER_FIRST_MS: u32 = 250;
 const WALK_SLICE_MS: u32 = 2;
 const MAX_LINK_RETRIES: u8 = 2;
-const REPAIR_DELAYS_MS: [u32; 5] = [60_000, 120_000, 240_000, 480_000, 900_000];
+pub(super) const REPAIR_DELAYS_MS: [u32; 5] = [60_000, 120_000, 240_000, 480_000, 900_000];
 const DIRECT: u16 = 1 << 8;
 const ZERO: u16 = 1 << 9;
 
