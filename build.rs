@@ -12,6 +12,7 @@ fn main() {
     println!("cargo::rustc-env=TEKMAR_BUILD_REVISION={rev}");
     println!("cargo::rerun-if-changed=link.x");
     println!("cargo::rerun-if-changed=src/inspect/link.x");
+    println!("cargo::rerun-if-changed=src/recovery/link.x");
     if std::env::var("TARGET").as_deref() == Ok("thumbv4t-none-eabi") {
         let dir = std::env::var("CARGO_MANIFEST_DIR").unwrap();
         if std::env::var_os("CARGO_FEATURE_RAM_TRIAL").is_some() {
@@ -20,5 +21,6 @@ fn main() {
         println!("cargo::rustc-link-arg-bin=tekmar-tn4-firmware=-T{dir}/link.x");
         println!("cargo::rustc-link-arg-examples=-T{dir}/link.x");
         println!("cargo::rustc-link-arg-bin=isp-inspect=-T{dir}/src/inspect/link.x");
+        println!("cargo::rustc-link-arg-bin=recovery=-T{dir}/src/recovery/link.x");
     }
 }

@@ -96,10 +96,12 @@ the request body is empty. All integers are little endian.
 
 ### Firmware identity
 
-At flash address `0x100`: eight ASCII bytes `TEKMARFW`, model u16 LE,
+At flash address `0x1100`: eight ASCII bytes `TEKMARFW`, model u16 LE,
 hardware profile u16 LE, and 40 ASCII lowercase Git hex digits.
 An unstamped build uses `unversioned` followed by 29 zero bytes.
-With the ROM synchronized, `R 256 52` reads the same bytes without unlocking.
+With the ROM synchronized, `R 4352 52` reads the same bytes without unlocking.
+The [recovery sector](recovery.md) separately identifies the board at
+`0x100` so an interrupted application update cannot remove its identity.
 For model 482, profile 1 (`e2 01 01 00`, `482-early`)
 is for lots 6662 through 11474; reporting starts off and P0.7 is unused.
 Profile 2 (`e2 01 02 00`, `482-late`) reads the reporting DIP on lots

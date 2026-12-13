@@ -38,11 +38,11 @@ Debug information stays in the ELF, not in the binary loaded on the device.
 `make image` builds `482-early`, `482-late` and `485` under
 `target/images/` (ELF, `.bin` and `.hex` each). To build only one,
 use its Make target, for example `make image-485`. The linker
-and image checker allow the full 256 KiB of LPC2146 application flash
-([UM10139, section 21.5](https://www.nxp.com/docs/en/user-guide/UM10139.pdf#page=301)). The client checks each additional 32 KiB
-sector before erasing anything: it must be blank or covered by a verified
-custom image with an erased tail. The build checks the LPC vector checksum,
-ARM entry addresses, code read protection word, size and HEX round trip.
+and image checker divide the 256 KiB of LPC2146 user flash into a 4 KiB
+[recovery sector](docs/recovery.md) and up to 252 KiB for the sealed
+application. Use the complete binary or HEX, not the relocated application
+ELF. The build checks both vector tables, the recovery fingerprint, code
+read protection word, size and HEX round trip.
 `make check` exercises the parser and runs each flash image at both 9600
 and 187500 baud in the emulator. It tests capture, UART backpressure, panel
 deadlines, stack headroom and the handoff to ROM. On each 482 it also
@@ -131,9 +131,9 @@ mode at `0x40001000`. This exercises the protocol on real hardware without any
 flash erase/program command. Power cycling normally returns to the application
 installed in flash, not the RAM trial.
 
-Each release flash image also carries the same small, SRAM-linked ISP
-inspector for the [Python installer](https://github.com/jameshilliard/tekmar-tn4).
-It is data to the running application, not a second bootloader. In an
+The early 482 release image carries the common SRAM-linked ISP inspector
+for the [Python installer](https://github.com/jameshilliard/tekmar-tn4).
+It is data to the running application, distinct from sector zero. In an
 already confirmed, unprotected LPC2146 ROM session the host uploads the
 packaged inspector and verifies it in SRAM before execution.
 `HASH` returns SHA-256 of physical flash from zero to a specified end;

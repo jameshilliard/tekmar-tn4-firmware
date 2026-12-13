@@ -33,6 +33,12 @@ path = "src/inspect/main.rs"
 test = false
 bench = false
 
+[[bin]]
+name = "recovery"
+path = "src/recovery/main.rs"
+test = false
+bench = false
+
 [profile.release]
 opt-level = "s"
 lto = true

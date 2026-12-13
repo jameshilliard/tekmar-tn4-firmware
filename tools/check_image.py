@@ -7,7 +7,7 @@ from pathlib import Path
 
 from firmware_info import (
     FIRMWARE_INFO, FIRMWARE_INFO_OFFSET, INSPECTOR_FOOTER, TARGETS_BY_NAME,
-    FirmwareInfo, FirmwareTarget, inspection_code,
+    RECOVERY_OFFSET, FirmwareInfo, FirmwareTarget, check_flash_layout, inspection_code,
 )
 
 IMAGE_TARGETS = {name: t.value for name, t in TARGETS_BY_NAME.items()}
@@ -17,7 +17,8 @@ def check(image: bytes, ram: bool = False, *, target: tuple[int, int], revision:
     base, capacity = (0x40001000, 0x6000) if ram else (0, 0x40000)
     if not 0x200 < len(image) <= capacity:
         raise ValueError("image outside the intended memory region")
-    info = FirmwareInfo.decode(image[FIRMWARE_INFO_OFFSET:FIRMWARE_INFO_OFFSET + FIRMWARE_INFO.size])
+    offset = RECOVERY_OFFSET if ram else FIRMWARE_INFO_OFFSET
+    info = FirmwareInfo.decode(image[offset:offset + FIRMWARE_INFO.size])
     if target not in IMAGE_TARGETS.values() or info.target != target or (
         revision is not None and (info.revision or "unversioned") != revision
     ):
@@ -26,6 +27,8 @@ def check(image: bytes, ram: bool = False, *, target: tuple[int, int], revision:
     if not ram:
         code = inspection_code(image, carrier=target == FirmwareTarget.EARLY_482.value)
         app_end -= len(code) + INSPECTOR_FOOTER.size
+        check_flash_layout(image, target, app_end)
+        return
     vectors = struct.unpack_from("<8I", image)
     if sum(vectors) & 0xFFFFFFFF:
         raise ValueError("invalid LPC2146 vector checksum")

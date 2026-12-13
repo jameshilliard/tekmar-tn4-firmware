@@ -154,7 +154,8 @@ def run(path, ram, fast):
             assert any(
                 k == 6 and v.startswith(rpc(4, EXT + 1, b"\10\0\4")) for k, v in packets
             )
-            assert reply(EXT + 4, image[0x100:0x134]) and reply(0x1000, bytes([0, 1]))
+            info = 0x100 if ram else 0x1100
+            assert reply(EXT + 4, image[info:info + 52]) and reply(0x1000, bytes([0, 1]))
             call(EDIT, EDIT_KEY, True)
             next_stage("guard-read")
         elif stage == "guard-read" and trace_tx(0, BASELINE_REQUEST):

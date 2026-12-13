@@ -48,11 +48,20 @@ class BackupTest(unittest.IsolatedAsyncioTestCase):
         for base, ram in [(0, False), (0x40001000, True)]:
             with self.subTest(ram=ram):
                 image = synthetic_image(base, 485, 1)
+                if not ram:
+                    boot = bytearray(b"\xff" * 4096)
+                    boot[:32] = image[:32]
+                    struct.pack_into("<8I", boot, 32, 0x200, *range(0x1004, 0x1020, 4))
+                    struct.pack_into("<8sHH", boot, 0x100, b"TN4BOOT1", 485, 1)
+                    boot[-32:] = sha256(boot[:-32]).digest()
+                    data = boot + synthetic_image(0x1000, 485, 1)[:4096]
+                    struct.pack_into("<I", data, 0x1040, len(data) + 44)
+                    image = bytes(data)
                 # A valid image footer must not disguise the wrong link address.
                 image += struct.pack("<8sI", b"TN4IMG01", 0)
                 image += sha256(image).digest()
                 check(image, ram=ram, target=(485, 1))
-                with self.assertRaisesRegex(ValueError, "vector"):
+                with self.assertRaises(ValueError):
                     check(image, ram=not ram, target=(485, 1))
                 for board in FirmwareTarget:
                     if board is FirmwareTarget.GATEWAY_485:
