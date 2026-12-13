@@ -275,6 +275,13 @@ def run(path, ram, fast=False, *, board, normal_reads=False, client_script=None,
     }
     sweep_bits.update(addressed_sweeps)
     probe_slots.update(bits + "00" for bits in sweep_bits)
+
+    def allow_sweep(port, query):
+        bits = protected_bits(query)
+        addressed_sweeps.setdefault(bits, set()).add(port)
+        sweep_bits.add(bits)
+        probe_slots.add(bits + "00")
+
     line_sends = [[] for _ in PORTS]
     wire_log = deque(maxlen=12)
     cache_seen = set()
@@ -832,18 +839,18 @@ def run(path, ram, fast=False, *, board, normal_reads=False, client_script=None,
             peers.add(port)
         if client_script is not None and not raw_mode and not bad_crc:
             # A long scripted transaction can cross the first status sweep.
-            # Admit only the zero-level, single-node read for an identified
-            # thermostat on this line. It must not consume a scripted reply.
+            # Only admit addressed reads for an identity on this line. Keep
+            # explicitly scripted I/O discovery strict, including duplicates.
             header = int.from_bytes(body[:4], "big")
             node = (header >> 6) & 31
-            if ((header >> 20) & 0x3ff == 0x2e7 and 1 <= node <= 24
-                and body[4:6] == bytes(2) and len(body) >= 12 and body[6] & 31 == 31
-                and body[7:12].hex() in ("c1a201d204", "8e9a01c604", "8e9a013805")):
-                query = bytes.fromhex("35f00005 0000") + (1 << (node - 1)).to_bytes(3, "little")
-                bits = protected_bits(query)
-                addressed_sweeps.setdefault(bits, set()).add(port)
-                sweep_bits.add(bits)
-                probe_slots.add(bits + "00")
+            if ((header >> 20) & 0x3ff == 0x2e7 and node
+                and body[4:6] == bytes(2) and len(body) >= 12 and body[6] & 31 == 31):
+                subnet = (header >> 12) & 255
+                discovery = bytes.fromhex("1f600002") + bytes((subnet, node))
+                if not any(p == port and bytes.fromhex(q) == discovery for p, q, _ in client_script):
+                    allow_sweep(port, discovery)
+                if node <= 24 and body[7:12].hex() in ("c1a201d204", "8e9a01c604", "8e9a013805"):
+                    allow_sweep(port, bytes.fromhex("35f00005 0000") + (1 << (node - 1)).to_bytes(3, "little"))
         protected = protected_bits(body)
         if bad_crc:
             protected = protected[:-1] + ("0" if protected[-1] == "1" else "1")
