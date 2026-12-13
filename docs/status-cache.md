@@ -86,11 +86,10 @@ stays unknown or suspect until its own report arrives.
 An ACK, transmit echo, malformed report or timed-out query does not supply a
 value. In particular, an unavailable snowmelt pump word is not pump-off.
 
-The one-byte directory allows 255 samples, slots 0 through 254. The
-[shared arena](block-cache.md#shared-device-storage) charges 8 bytes for
-each sample header and ordinarily two path bytes plus the retained data.
-Up to eight snowmelt endpoint/address groups share path metadata, so each
-key's exact word fits in just its header. Further groups use regular
+The [shared arena](block-cache.md#shared-device-storage) charges 9 bytes for
+a sample header (length, observation time, tag and path) plus the retained
+data. Up to eight snowmelt endpoint/address groups share path metadata,
+so each key's exact word replaces the path in the header. Further groups use regular
 records. Every key has its own observation time and capture-gap state.
 
 Under pressure, reclaim suspect samples, then optional snowmelt keys outside `19..30`,
@@ -115,17 +114,19 @@ No directory operation transmits on tN4.
 
 | Request or update body (hex tags) | OK/Report body |
 | --- | --- |
-| Request empty | `00 capacity:u8 used:u8 generation:u32 uptime_seconds:u32 missed:u32 transmitted_reads:u32 reporting:u8 payload_capacity:u16 payload_used:u16 evictions:u32 families[7]` |
-| Request `01 cursor:u8` | Echo of request, then the first occupied row at or after cursor. Echo alone ends the walk. Resume at slot + 1. |
+| Request empty | `00 capacity:u16 used:u16 generation:u32 uptime_seconds:u32 missed:u32 transmitted_reads:u32 reporting:u8 payload_capacity:u16 payload_used:u16 evictions:u32 arena_capacity:u16 families:7*u16` |
+| Request `01 cursor:u16` | Echo of request, then the first occupied row at or after cursor. Echo alone ends the walk. Resume at slot + 1. |
 | Update `00` or `01` | Echo; disable/enable shared change reports. Do not disable on disconnect when other clients may share the link. |
 | Unsolicited Report | `01 row` for a changed value; `04 slot:u16 generation:u32` for one removal (same format as the block directory); `03` to discard the host directory and resnapshot. |
 
-Byte usage includes headers. Capacity adds the currently free arena bytes. The seven
-one-byte slot counts sum to `used`, in order: snowmelt, I/O, air groups
+Byte usage includes headers. Subtract `payload_used` from `payload_capacity`
+to obtain free bytes out of `arena_capacity`. The slot ID space is sized to
+exceed the number of minimum-sized records the arena can hold. The seven
+little-endian 16-bit family counts sum to `used`, in order: snowmelt, I/O, air groups
 and humidity, demand and heartbeats, plant, line services and faults,
 other.
 
-A row is `slot:u8 generation:u32 observed_seconds:u32 flags:u8
+A row is `slot:u16 generation:u32 observed_seconds:u32 flags:u8
 port:u8 subnet:u8 node:u8 message_id:u16 payload...`. A snowmelt row is
 normalized to one address, count 1 and one key/word; other rows carry the
 peer's payload. Bit 0 of flags marks a capture gap. Bit 1 means the last

@@ -124,7 +124,7 @@ def run(path, ram, fast=False, *, board, normal_reads=False, client_script=None,
     cpu = Uc(UC_ARCH_ARM, UC_MODE_ARM)
     base = 0x40001000 if ram else 0
     if not ram:
-        cpu.mem_map(0, 0x18000)
+        cpu.mem_map(0, 0x40000)
     cpu.mem_map(0x40000000, 0x8000)
     cpu.mem_write(0x40000200, b"\xa5" * 0xe00)
     cpu.mem_write(base, path.read_bytes())
@@ -984,8 +984,8 @@ def run(path, ram, fast=False, *, board, normal_reads=False, client_script=None,
                     extension(0x17)
                 elif phase == "cache-stats":
                     tag, capacity, used, generation, _, finds, history, pool, size, groups, on = struct.unpack("<BHH3IBHHBB", body)
-                    assert tag == 0 and 0 < used <= capacity == 1024 and generation and history and on == 1 and not finds
-                    assert 0 < size <= pool < 15580 and not groups
+                    assert tag == 0 and 0 < used <= capacity == 4096 and generation and history and on == 1 and not finds
+                    assert 0 < size <= 15580 < pool < 24576 and not groups
                     phase = "cache-unsubscribe"
                     extension(0x17, b"\0", True)
                 else:
@@ -995,13 +995,13 @@ def run(path, ram, fast=False, *, board, normal_reads=False, client_script=None,
             elif method == 0x544bf018:
                 assert data[0] == 4
                 if phase == "presence-directory":
-                    tag, capacity, used, gen, uptime, missed, evictions, rows, subscribed = struct.unpack("<BBB5IB",data[5:])
+                    tag, capacity, used, gen, uptime, missed, evictions, rows, subscribed = struct.unpack("<BHH5IB",data[5:])
                     assert tag == 0 and 0 < used <= capacity and gen and not any((missed,evictions,rows,subscribed))
                     phase = "presence-row"
-                    extension(0x18,b"\1\0")
+                    extension(0x18,b"\1\0\0")
                 else:
-                    assert phase == "presence-row" and data[5:7] == b"\1\0"
-                    port, subnet, node, mask, last = struct.unpack("<BBBBI",data[7:])
+                    assert phase == "presence-row" and data[5:8] == b"\1\0\0"
+                    port, subnet, node, mask, last = struct.unpack("<BBBBI",data[8:])
                     assert node and mask & (1 << port)
                     phase = "normal-block"
                     peers.update((3,4))

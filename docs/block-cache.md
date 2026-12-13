@@ -98,15 +98,16 @@ a resync notice replaces lost changes; the gateway never waits for a client.
 
 ## Shared device storage
 
-One foreground-owned SRAM arena serves all four kinds of records. It is
-15,580 bytes on either 482 and 16,164 bytes on the 485. From low addresses
+One foreground-owned SRAM arena serves all five kinds of records. It is
+22,532 bytes on either 482 and 22,816 bytes on the 485. From low addresses
 to high addresses:
 
 | Region | Cost |
 | --- | --- |
-| Configuration payloads | Exact reported body length, including zero |
+| Configuration blocks | 7-byte header (key, mask, length and flags) plus the exact reported body |
 | Free | One contiguous range, usable by any region |
-| [Operating samples](status-cache.md) | 8 bytes per sample plus any path and data |
+| [Operating samples](status-cache.md) | 9 bytes plus any non-inline data |
+| [Device presence](presence.md) | 7 bytes per logical source |
 | [Physical traffic](tpck-bridge.md#traffic-counters) | 20 bytes per route |
 | Stock-compatible inventory | 64 bytes per occupied port/node, not per possible node |
 
@@ -116,26 +117,31 @@ inventory and counter removal can move the last row into the vacated row.
 The arena needs no free list, alignment holes or heap. Same-size updates
 do not compact. The interrupt handlers never access this storage.
 
-Status values are packed in slot order. Bulk retirement copies survivors
-once and adjusts each offset once. A batch of route or inventory removals
-moves the lower regions as a unit, not once per disappearing row.
+Blocks and operating samples are packed separately in stable slot order.
+A four-byte index per 16 possible IDs records occupancy and the cumulative
+byte boundary. At most 15 variable lengths precede any record within a page.
+Block lookups start at a hash page; a spill bit preserves collision chains
+when a deletion opens an earlier hole. Compacting bytes does not change
+surviving slot IDs. The inventory index, these small lookup tables and
+per-line state are outside the arena.
 
-The 1,024 block keys, masks, lengths, status offsets, inventory index and
-per-line protocol state live outside the arena. Block and status directories
-each report `payload_capacity` as their own used bytes plus the **same**
-free range at query time. Subtract usage to find headroom; do not add
-capacities. A zero ceiling is possible when another region fills the arena.
+Directory capacity describes the ID space, not a reservation. The 4,096
+block IDs exceed the number of minimum-sized records that could fit even
+if nothing else used SRAM. Block and status directories report
+`payload_capacity` as occupied record bytes plus the **same** free range.
+Subtract `payload_used` in that sample for remaining space. Do not add the
+two capacities. The status directory also reports total arena bytes.
 
 A new valid record does not wait for a quiet-device probe. For byte pressure
 the gateway reclaims unowned counters, suspect values, optional snowmelt
 keys and I/O channels, ordinary configuration, current telemetry, faults,
-then identity. A full slot directory reclaims its own entries. A growing
+then identity. If only protected routes and their presence records remain,
+retire the oldest other owner and release its counters together. A growing
 block keeps its slot. Pressure removal normally emits a single-slot delta.
 Bulk topology changes, an overwritten pending update or queue overflow
 require resynchronization.
 
-Reclamation marks the owner incomplete. Once there is a spare slot and
-space for a maximum block, maintenance revisits one peer at a time to
+Reclamation marks the owner incomplete. Once there is space for a maximum block, maintenance revisits one peer at a time to
 repair missing catalog entries or reacquire identity. The verification
 cursor also retains one displaced key per line, including its selector,
 for a directed read even outside the catalog. A quiet peer, preempted

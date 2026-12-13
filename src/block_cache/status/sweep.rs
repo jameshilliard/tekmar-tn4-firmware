@@ -1,6 +1,6 @@
 //! One candidate per idle work slice. Verification reads are independent of recent broadcasts.
 use super::{
-    CAPACITY, VACANT,
+    CAPACITY, Page, VACANT,
     reports::{IO_CHANGE, IO_DISCOVERY, IO_REPLY},
 };
 use crate::block_cache::{Cache, Endpoint, Key, SLOTS, TOMBSTONE, warm::REPAIR_DELAYS_MS};
@@ -92,7 +92,7 @@ pub(super) struct Walk {
     block_last: u32,
     block_pace: BlockPace,
     queued: Pending,
-    repair: u8,
+    repair: u16,
     resume_wait: bool,
     wait_start: u32,
     displaced: Option<Key>,
@@ -192,14 +192,14 @@ impl Cache<'_> {
         Request::gateway_class_zero(path.port(), StatusService::Humidity as u32, &body)
     }
     fn live_identity(&self, port: usize, slot: usize) -> Option<Endpoint> {
-        let key = *self.store.keys.get(slot)?;
+        let key = self.store.key(slot);
         let p = key.endpoint();
         (key.route > TOMBSTONE
             && key == Key::identity(p)
             && self.store.trusted(slot)
             && usize::from(p.port()) == port
             && p.node() != 0
-            && self.state.presence.recently_heard(p))
+            && self.state.presence.recently_heard(self.store.pool(), p))
         .then_some(p)
     }
     fn product_and_j(&self, path: Endpoint) -> Option<(u32, u16)> {
@@ -366,7 +366,10 @@ impl Cache<'_> {
         let i = i - OBSERVED_START;
         let s = self.sample(i)?;
         let p = self.path(s);
-        if p == VACANT || usize::from(p.port()) != port || !self.state.presence.recently_heard(p) {
+        if p == VACANT
+            || usize::from(p.port()) != port
+            || !self.state.presence.recently_heard(self.store.pool(), p)
+        {
             return None;
         }
         if let Some([address, _, key, ..]) = self.snow(s) {
@@ -446,7 +449,7 @@ impl Cache<'_> {
     pub(super) fn prioritize(&mut self, path: Endpoint, slot: usize) {
         if let Some(w) = self.status.walks.get_mut(usize::from(path.port())) {
             // A later invalidation can precede the current cursor.
-            w.repair = w.repair.max((CAPACITY - slot) as u8);
+            w.repair = w.repair.max((CAPACITY - slot) as u16);
             if w.delay == VERIFY_MS {
                 w.resume_wait = true;
                 w.wait_start = w.last;
@@ -465,7 +468,7 @@ impl Cache<'_> {
         } else {
             return Some(self.path(self.sample(i - OBSERVED_START)?));
         };
-        Some(self.store.keys.get(slot)?.endpoint())
+        Some(self.store.key(slot).endpoint())
     }
 
     // Spend one slice on suspect values before resuming the ordinary cursor.
@@ -475,12 +478,12 @@ impl Cache<'_> {
         let path = self.path(s);
         if !s.suspect()
             || usize::from(path.port()) != port
-            || !self.state.presence.recently_heard(path)
+            || !self.state.presence.recently_heard(self.store.pool(), path)
         {
             return None;
         }
         if super::kind(s.id()) == IO_REPLY && self.entry(Key::identity(path)).is_some() {
-            if !self.state.presence.needs_io(path) {
+            if !self.state.presence.needs_io(self.store.pool(), path) {
                 return None;
             }
             let req = Request::gateway_class_zero(
@@ -526,8 +529,11 @@ impl Cache<'_> {
         }
         let w = self.status.walks.get_mut(port)?;
         if w.repair != 0 && !w.snow_only {
-            let i = CAPACITY - usize::from(w.repair);
-            w.repair -= 1;
+            let Some(i) = Page::next(&self.status.pages, CAPACITY - usize::from(w.repair)) else {
+                w.repair = 0;
+                return None;
+            };
+            w.repair = (CAPACITY - i - 1) as u16;
             let (req, pending) = self.repair_status(port, i, ms)?;
             let w = self.status.walks.get_mut(port)?;
             w.queued = pending;
@@ -535,10 +541,25 @@ impl Cache<'_> {
             return Some(req);
         }
         for _ in 0..IDENTITY_SLICE {
-            let i = usize::from(self.status.walks.get(port)?.cursor);
+            let mut i = usize::from(self.status.walks.get(port)?.cursor);
+            if i >= OBSERVED_START {
+                i = OBSERVED_START
+                    + Page::next(&self.status.pages, i - OBSERVED_START).unwrap_or(CAPACITY - 1);
+            } else if i >= DEVICE_START {
+                let from = (i - DEVICE_START) / 2;
+                if let Some(slot) = self.store.next(from) {
+                    if slot != from {
+                        i = DEVICE_START + slot * 2;
+                    }
+                } else {
+                    i = OBSERVED_START - 1;
+                }
+            } else if i >= STAGE_START {
+                i = STAGE_START + self.store.next(i - STAGE_START).unwrap_or(SLOTS - 1);
+            }
             let req = self.status_request(port, i, ms);
             let w = self.status.walks.get_mut(port)?;
-            w.cursor += 1;
+            w.cursor = i as u16 + 1;
             if usize::from(w.cursor) == END {
                 if w.postponed != 0 {
                     // Finish other endpoints before one bounded snow-only catch-up.
@@ -617,7 +638,10 @@ impl Cache<'_> {
         let (key, pending) = if refill
             && let Some(k) = w.displaced
             && w.refill_due(ms)
-            && self.state.presence.recently_heard(k.endpoint())
+            && self
+                .state
+                .presence
+                .recently_heard(self.store.pool(), k.endpoint())
         {
             if self.entry(k).is_some() {
                 self.status.walks.get_mut(port)?.displaced = None;
@@ -625,9 +649,12 @@ impl Cache<'_> {
             }
             (k, Pending::Refill(k.endpoint()))
         } else {
-            let i = usize::from(w.block_cursor);
-            w.block_cursor = (w.block_cursor + 1) % SLOTS as u16;
-            let k = *self.store.keys.get(i)?;
+            let i = self
+                .store
+                .next(usize::from(w.block_cursor))
+                .unwrap_or(SLOTS - 1);
+            w.block_cursor = (i as u16 + 1) % SLOTS as u16;
+            let k = self.store.key(i);
             if k.route <= TOMBSTONE
                 || usize::from(k.port()) != port
                 || k.node() == 0
@@ -637,7 +664,11 @@ impl Cache<'_> {
             }
             (k, Pending::Read(k.endpoint()))
         };
-        if !self.state.presence.recently_heard(key.endpoint()) {
+        if !self
+            .state
+            .presence
+            .recently_heard(self.store.pool(), key.endpoint())
+        {
             return None;
         }
         let req = Query::new(
@@ -675,7 +706,7 @@ impl Cache<'_> {
         self.status.probes = self.status.probes.saturating_add(1);
         if let Some(w) = self.status.walks.get_mut(port) {
             if let Pending::IoRepair(path) = w.queued {
-                self.state.presence.io_sent(path);
+                self.state.presence.io_sent(self.store.pool_mut(), path);
             }
             w.queued = Pending::Idle;
             if w.stage_candidate != 0 {

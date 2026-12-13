@@ -2,11 +2,16 @@ use super::*;
 use crate::device_pool::{BYTES, ROUTES, ROW};
 use crate::tn4::tx::Outcome;
 
-fn fill(c: &mut Cache) {
+pub(super) fn fill(c: &mut Cache) {
     assert!(c.heard(Endpoint::at(0, 1, 1), false));
     let mut id = 0x200u16;
     while c.store.pool().free() > 0 {
-        let len = c.store.pool().free().min(MAX_DATA);
+        let free = c.store.pool().free();
+        let len = if free <= MAX_DATA + storage::HEADER {
+            free - storage::HEADER
+        } else {
+            (free - 2 * storage::HEADER - 2).min(MAX_DATA)
+        };
         let mut payload = [0x42; 63];
         payload[..2].copy_from_slice(&id.to_le_bytes());
         payload[2] = 1;
@@ -109,11 +114,34 @@ fn a_full_arena_accepts_status_growth_and_multi_victim_reclamation() {
             },
             1,
         );
-        assert_eq!(&r.payload()[16..20], &[0; 4]);
-        assert_ne!(&r.payload()[29..33], &[0; 4]);
+        assert_eq!(&r.payload()[18..22], &[0; 4]);
+        assert_ne!(&r.payload()[31..35], &[0; 4]);
         c.reset();
         assert_eq!(c.store.pool().free(), BYTES - ROW);
     })
+}
+
+#[test]
+fn inventory_admission_does_not_retire_its_own_quiet_peer() {
+    check(|c| {
+        let ep = Endpoint::at(0, 1, 1);
+        assert!(c.heard(ep, true));
+        let report = frame(message::BLOCK_REPORT, 1, &[0x14, 0, 2, 0]);
+        c.received(0, &report);
+        c.presence_time(300);
+        for n in 1..BYTES / (ROW + crate::device_pool::PEER) {
+            assert!(c.heard(Endpoint::at(1, n as u8, 1 + (n / 256) as u8), true));
+        }
+        assert!(c.store.pool().free() < size_of::<crate::inventory::Device>());
+        c.observe_inventory(0, &report, 300);
+        let i = c.store.inventory.traffic.index([0, 1, 1]).unwrap();
+        assert_eq!(
+            &c.store.pool().rows().nth(i).unwrap()[4..8],
+            &1u32.to_le_bytes()
+        );
+        assert!(c.store.pool().device(0, 0).is_some());
+        assert!(c.heard(ep, true));
+    });
 }
 
 #[test]
@@ -149,18 +177,18 @@ fn pressure_prefers_suspect_blocks_then_optional_samples_before_active_faults() 
         let target = (0..SLOTS)
             .find(|&i| c.store.value_len(i) == MAX_DATA)
             .unwrap();
-        let victim = c.store.keys[target];
+        let victim = c.store.key(target);
         c.store.trust(target, false);
         c.state.changes.subscribe(true);
         c.make_room(1, None).unwrap();
         assert!(c.entry(victim).is_none());
         assert_eq!(c.block_report().unwrap().payload()[5], 4);
         assert_eq!(super::status::rows(c).len(), 2);
-        c.make_room(MAX_DATA + 1, None).unwrap();
+        c.make_room(MAX_DATA + storage::HEADER + 1, None).unwrap();
         let remaining = super::status::rows(c);
         assert_eq!(remaining.len(), 1);
         assert_eq!(&remaining[0][14..], &[12, 9]);
-        c.make_room(MAX_DATA + 9, None).unwrap();
+        c.make_room(MAX_DATA + storage::HEADER + 10, None).unwrap();
         assert_eq!(super::status::rows(c), remaining);
         assert_eq!(c.state.missed, 0);
     })
@@ -181,7 +209,7 @@ fn freed_capacity_repairs_the_displaced_instance_and_reopens_the_owner_catalog()
         assert_eq!(
             c.state.used as usize,
             (0..SLOTS)
-                .filter(|&j| c.store.keys[j].route > TOMBSTONE)
+                .filter(|&j| c.store.key(j).route > TOMBSTONE)
                 .count()
         );
         assert!(!c.refill_ready());
@@ -242,23 +270,27 @@ fn displaced_selector_survives_silence_preemption_and_unanswered_reads() {
 fn sustained_slot_pressure_and_repeated_port_retirement_preserve_every_survivor() {
     check(|c| {
         for cycle in 0..4 {
-            for n in 0..SLOTS * 2 {
+            for n in 0..(BYTES / 9) * 2 {
                 let port = n % PORT_COUNT;
                 let [a, b] = (0x1000 + n as u16).to_le_bytes();
                 let packet = frame(message::BLOCK_REPORT, 1, &[a, b, 3, cycle, n as u8]);
                 let slot = c.observe(port, &packet, 0, false).unwrap();
                 assert_eq!(&c.notify(slot).payload()[15..], &packet[4..]);
             }
-            assert_eq!(usize::from(c.state.used), SLOTS);
-            for i in 0..255 {
+            assert_eq!(
+                usize::from(c.state.used),
+                (BYTES - PORT_COUNT * (ROW + crate::device_pool::PEER)) / 9
+            );
+            for i in 0..300 {
                 let port = i % PORT_COUNT;
                 let mut channel = [cycle; 63];
-                channel[..3].copy_from_slice(&[1, 1, i as u8]);
+                // Stage telemetry outranks ordinary configuration.
+                channel[..3].copy_from_slice(&[i as u8, (i / 256) as u8, 1]);
                 let size = 13 + i % 37;
-                c.observe_status(Endpoint::at(port as u8, 1, 1), 0x1f5, &channel[..size], 2);
+                c.observe_status(Endpoint::at(port as u8, 1, 1), 0x367, &channel[..size], 2);
             }
             let all = super::status::rows(c);
-            assert_eq!(all.len(), 255);
+            assert_eq!(all.len(), 300);
             let mut expected = all.clone();
             for p in 0..PORT_COUNT {
                 c.forget(p as u8, None);

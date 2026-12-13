@@ -2,9 +2,9 @@ ENTRY(_start)
 EXTERN(__tekmar_no_panic_guard)
 ASSERT(DEFINED(__tekmar_no_panic_guard), "missing target panic guard")
 MEMORY {
-    /* Custom installer checks ownership of sector 9 before any erase. */
+    /* Custom installer checks ownership of all additional sectors before any erase. */
     IMAGE (rx) : ORIGIN = DEFINED(__ram_trial) ? 0x40001000 : 0,
-                 LENGTH = DEFINED(__ram_trial) ? 24K : 96K
+                 LENGTH = DEFINED(__ram_trial) ? 24K : 256K
     /* Leave the bottom 0x200 and top 0x120 bytes to the bootloader. */
     LOW (rw) : ORIGIN = 0x40000200, LENGTH = 0xe00
     RAM (rw) : ORIGIN = DEFINED(__ram_trial) ? 0x40007000 : 0x40001000,
@@ -29,7 +29,7 @@ SECTIONS {
     __data_load = LOADADDR(.data);
     .main_bss (NOLOAD) : ALIGN(4) {
         __main_start = .;
-        *(.bss.inventory .bss.cache_state)
+        *(.bss.inventory)
         . = ALIGN(4);
         __main_end = .;
     } > RAM

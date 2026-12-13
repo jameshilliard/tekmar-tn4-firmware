@@ -11,9 +11,10 @@ mod warm;
 use routes::Endpoint;
 pub use routes::Routes;
 pub use status::StatusCache;
-pub use storage::{Layout, Store, Values};
+pub use storage::{Layout, Store};
 
-pub const SLOTS: usize = 1024;
+// The sparse ID space can never fill before even the smallest records exhaust SRAM.
+pub const SLOTS: usize = (crate::device_pool::BYTES / storage::HEADER + 1).next_power_of_two();
 pub const INLINE: usize = 8; // one byte for each support-mask bit
 const MAX_DATA: usize = tn4::PAYLOAD_MASK as usize - 3; // block ID and mask
 const HISTORY: usize = 8;
@@ -227,12 +228,15 @@ impl Cache<'_> {
             walk.invalidate();
         }
         let mut removed = 0;
-        for k in self.store.keys.iter_mut() {
+        let mut cursor = 0;
+        while let Some(i) = self.store.next(cursor) {
+            cursor = i + 1;
+            let k = self.store.key(i);
             if k.route > TOMBSTONE
                 && address.is_none_or(|a| a == (k.subnet, k.node()))
                 && self.routes.includes_port(k.endpoint(), port)
             {
-                k.route = TOMBSTONE;
+                self.store.retire(i);
                 removed += 1;
             }
         }
@@ -244,7 +248,9 @@ impl Cache<'_> {
                         .routes
                         .includes_port(self.routes.resolve(Endpoint::at(via, subnet, node)), port))
         });
-        self.state.presence.forget(self.routes, port, address);
+        self.state
+            .presence
+            .forget(self.store.pool_mut(), self.routes, port, address);
         self.routes.forget(port, address);
         if let Some(read) = self.state.reads.get_mut(usize::from(port)) {
             read.nodes = 0;
@@ -254,6 +260,7 @@ impl Cache<'_> {
     pub fn reset(&mut self) {
         self.status.clear();
         self.store.pool_mut().clear_status();
+        self.store.pool_mut().clear_peers();
         self.store.clear();
         self.routes.clear();
         self.state.presence.reset();
@@ -280,8 +287,10 @@ impl Cache<'_> {
             return;
         }
         self.state.clean_ports &= !(1 << port);
-        for i in 0..SLOTS {
-            let k = self.store.keys[i];
+        let mut cursor = 0;
+        while let Some(i) = self.store.next(cursor) {
+            cursor = i + 1;
+            let k = self.store.key(i);
             if k.route > TOMBSTONE && self.routes.includes_port(k.endpoint(), port as u8) {
                 self.repair_row(i, ms);
             }
@@ -290,7 +299,7 @@ impl Cache<'_> {
 
     fn entry(&self, key: Key) -> Option<usize> {
         let i = self.store.locate(key)?;
-        (self.store.keys.get(i)? == &key).then_some(i)
+        (self.store.key(i) == key).then_some(i)
     }
 
     fn identity(&self, ep: Endpoint) -> Option<[u8; 6]> {
@@ -310,10 +319,12 @@ impl Cache<'_> {
         self.forget_hints(via.port(), Some((via.subnet, via.node())));
         // Samples from routes that were independent until now have no common ordering.
         self.retire_where(&|p, _, _| p == via || p == home);
-        self.state.presence.merge(home, via);
+        self.state.presence.merge(self.store.pool_mut(), home, via);
         let mut removed = 0;
-        for i in 0..SLOTS {
-            let k = self.store.keys[i];
+        let mut cursor = 0;
+        while let Some(i) = self.store.next(cursor) {
+            cursor = i + 1;
+            let k = self.store.key(i);
             if k.endpoint() != via {
                 continue;
             }
@@ -329,7 +340,7 @@ impl Cache<'_> {
                 self.store.retire(i);
                 removed += 1;
             } else {
-                self.store.keys[i] = target;
+                self.store.retag(i, target.route);
             }
         }
         self.retired(removed);
@@ -384,8 +395,8 @@ impl Cache<'_> {
             return;
         };
         self.state.route_cursor = i;
-        if let Some(&key) = self.store.keys.get(usize::from(i))
-            && key.route > TOMBSTONE
+        let key = self.store.key(usize::from(i));
+        if key.route > TOMBSTONE
             && key == Key::identity(key.endpoint())
             && self
                 .routes
@@ -475,8 +486,10 @@ impl Cache<'_> {
             }
             (message::BLOCK_UPDATE, _) => {
                 if let Some(update) = block::Update::parse(data) {
-                    for i in 0..SLOTS {
-                        let k = self.store.keys[i];
+                    let mut cursor = 0;
+                    while let Some(i) = self.store.next(cursor) {
+                        cursor = i + 1;
+                        let k = self.store.key(i);
                         if k.route > TOMBSTONE
                             && k.node() == update.node & NODE_MASK
                             && k.subnet == update.subnet
@@ -531,8 +544,10 @@ impl Cache<'_> {
                 {
                     // The source and block are intact; only these instances are suspect.
                     let target = self.routes.resolve(path);
-                    for i in 0..SLOTS {
-                        let k = self.store.keys[i];
+                    let mut cursor = 0;
+                    while let Some(i) = self.store.next(cursor) {
+                        cursor = i + 1;
+                        let k = self.store.key(i);
                         if k.endpoint() == target && k.block == [*lo, *hi] {
                             self.repair_row(i, ms);
                         }
@@ -624,13 +639,13 @@ impl Cache<'_> {
         ms: u32,
         source: Endpoint,
     ) -> Option<usize> {
-        let Some(i) = self.block_slot(key) else {
+        let Some(i) = self.store.locate(key) else {
             self.state.presence.need_space();
             self.state.missed = self.state.missed.saturating_add(1);
             self.repair_missing(key, ms);
             return None;
         };
-        let exists = *self.store.keys.get(i)? == key;
+        let exists = self.store.key(i) == key;
         let mut evidence = None;
         if exists {
             let (old_mask, old_data, trusted) = self.store.value(i)?;
@@ -656,8 +671,15 @@ impl Cache<'_> {
                 self.readdress_snowmelt(key.endpoint());
             }
         }
-        let growth = data.len().saturating_sub(self.store.value_len(i));
-        if self.make_room(growth, Some(i)).is_none() || self.store.put(i, key, mask, data).is_none()
+        let growth = if exists {
+            data.len().saturating_sub(self.store.value_len(i))
+        } else {
+            storage::HEADER + data.len()
+        };
+        if self
+            .reserve(growth, Some(i), Some(key.endpoint()))
+            .is_none()
+            || self.store.put(i, key, mask, data).is_none()
         {
             self.state.presence.need_space();
             if exists {
@@ -683,8 +705,8 @@ impl Cache<'_> {
 
     #[inline(never)]
     fn row(&self, mut reply: Reply, i: usize, generation: u32) -> Reply {
-        if let Some(k) = self.store.keys.get(i)
-            && k.route > TOMBSTONE
+        let k = self.store.key(i);
+        if k.route > TOMBSTONE
             && let Some((mask, body, _)) = self.store.value(i)
         {
             reply.append(&(i as u16).to_le_bytes());
@@ -740,10 +762,7 @@ impl Cache<'_> {
             }
             (service::REQUEST, [ROW, a, b]) => {
                 let start = usize::from(u16::from_le_bytes([*a, *b]));
-                let mut i = start;
-                while self.store.keys.get(i).is_some_and(|s| s.route <= TOMBSTONE) {
-                    i += 1;
-                }
+                let i = self.store.next(start).unwrap_or(SLOTS);
                 self.row(call.ok(call.body), i, self.state.changes.generation)
             }
             (service::REQUEST, [AUDIT, age]) if usize::from(*age) < HISTORY => {
@@ -795,14 +814,11 @@ mod tests {
     const READ: &[u8] = &[0x14, 0, 1, 2, 0, 0, 0];
     fn check(f: impl FnOnce(&mut Cache)) {
         let mut state = State::EMPTY;
-        let mut values = Values::EMPTY;
         let mut layout = Layout::EMPTY;
         let mut routes = Routes::EMPTY;
         let mut inventory = crate::inventory::Inventory::new();
         f(&mut Cache {
             store: Store {
-                keys: &mut [Key::EMPTY; SLOTS],
-                values: &mut values,
                 layout: &mut layout,
                 inventory: &mut inventory,
             },
@@ -925,18 +941,23 @@ mod tests {
                     false,
                 )
             };
-            for n in 0..SLOTS {
+            assert!(c.heard(Endpoint::at(0, 1, 1), true));
+            assert!(c.heard(Endpoint::at(0, 1, 2), true));
+            let limit = c.store.pool().free() / (storage::HEADER + 1);
+            for n in 0..limit {
                 assert!(put(c, 0x100 + n as u16, 1).is_some());
             }
             c.state.changes.subscribe(true);
             c.state.changes.generation = u32::MAX;
             let slot = put(c, 0xf100, 2).unwrap();
-            assert_eq!((usize::from(c.state.used), c.state.missed), (SLOTS, 0));
+            assert_eq!((usize::from(c.state.used), c.state.missed), (limit, 0));
             assert!(!c.state.changes.resync);
             let tombstone = c.block_report().unwrap();
-            assert_eq!(&tombstone.payload()[5..], &[4, 0, 0, 0, 0, 0, 0]);
+            assert_eq!(tombstone.payload()[5], 4);
+            assert_eq!(&tombstone.payload()[8..], &[0; 4]);
             let change = c.block_report().unwrap();
-            assert_eq!(&change.payload()[5..12], &[1, 0, 0, 1, 0, 0, 0]);
+            let [lo, hi] = (slot as u16).to_le_bytes();
+            assert_eq!(&change.payload()[5..12], &[1, lo, hi, 1, 0, 0, 0]);
             assert!(c.block_report().is_none());
             assert_eq!(&c.notify(slot).payload()[15..], &[0, 0xf1, 1, 42]);
             c.forget(0, Some((1, 1)));

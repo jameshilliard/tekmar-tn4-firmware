@@ -34,7 +34,7 @@ fn late_map_recovers_a_full_cache_without_a_repeat_identity() {
         peer(c, 0, 0x21, 31, message::MASTER_PRESENT, LOOPS);
         // A header alone does not establish whether the second line forwards the first.
         peer(c, 1, 0x22, 31, message::MASTER_PRESENT, &[]);
-        let count = SLOTS as u16 / 2 + 94;
+        let count = (crate::device_pool::BYTES / 16) as u16 + 94;
         let rows = |c: &mut Cache, n: u16| {
             let [lo, hi] = (0x200 + n).to_le_bytes();
             for p in [1, 0] {
@@ -48,17 +48,20 @@ fn late_map_recovers_a_full_cache_without_a_repeat_identity() {
         for n in 0..count {
             rows(c, n);
         }
-        assert_eq!(usize::from(c.state.used), SLOTS);
+        let full = c.state.used;
+        assert!(full > 1024 && c.store.pool().free() < 8);
         assert_eq!(c.routes.groups(), 0);
         assert_eq!(c.state.missed, 0);
         let admissions = 2 * u32::from(count + 1);
-        assert_eq!(c.state.changes.generation, admissions * 2 - SLOTS as u32);
+        assert_eq!(c.state.changes.generation, admissions * 2 - u32::from(full));
         c.state.changes.subscribe(true);
 
         peer(c, 1, 0x22, 31, message::MASTER_PRESENT, LOOPS);
         settle(c); // No identity, setting or other frame after the recovered map.
         assert_eq!(c.routes.groups(), 1);
-        assert!((SLOTS / 2..=usize::from(count) + 1).contains(&usize::from(c.state.used)));
+        assert!(
+            (usize::from(full) / 2..=usize::from(count) + 1).contains(&usize::from(c.state.used))
+        );
         peer(c, 1, 0x22, 31, message::MASTER_PRESENT, LOOPS);
         assert!(!c.routes_pending());
         let misses = c.state.missed;
@@ -66,7 +69,10 @@ fn late_map_recovers_a_full_cache_without_a_repeat_identity() {
             rows(c, n);
         }
         assert_eq!(c.state.used, count + 1);
-        assert_eq!(c.store.payload_used(), count + 6);
+        assert_eq!(
+            c.store.payload_used(),
+            count + 6 + (count + 1) * storage::HEADER as u16
+        );
         assert_eq!(c.state.missed, misses);
         assert!(c.state.changes.resync);
     });
@@ -169,6 +175,48 @@ fn conflicting_old_observations_are_not_published_as_current() {
 }
 
 #[test]
+fn spilled_hash_page_survives_holes_compaction_and_reuse() {
+    check(|c| {
+        let mut records = Vec::<(Key, usize), 33>::new();
+        let path = Endpoint::at(0, 0x21, 4);
+        for n in 0x100..=u16::MAX {
+            let key = Key {
+                block: n.to_le_bytes(),
+                ..Key::identity(path)
+            };
+            if key.hash() / storage::GROUP != SLOTS / storage::GROUP - 1 {
+                continue;
+            }
+            let slot = report(c, 0, &[key.block[0], key.block[1], 0]).unwrap();
+            records.push((key, slot)).unwrap_or_else(|_| unreachable!());
+            if records.is_full() {
+                break;
+            }
+        }
+        assert!(records.is_full());
+        assert_eq!(
+            c.store.payload_used() as usize,
+            records.len() * storage::HEADER
+        );
+        let removed = records[0];
+        c.store.retire(removed.1);
+        c.retired(1);
+        for &(key, slot) in &records[1..] {
+            assert_eq!(c.entry(key), Some(slot));
+            assert_eq!(
+                report(c, 0, &[key.block[0], key.block[1], 1, 45]),
+                Some(slot)
+            );
+        }
+        assert_eq!(
+            report(c, 0, &[removed.0.block[0], removed.0.block[1], 0]),
+            Some(removed.1)
+        );
+        assert_eq!(c.state.missed, 0);
+    });
+}
+
+#[test]
 fn hundreds_of_short_values_round_trip_without_disturbing_stable_slots() {
     check(|c| {
         let mut slots = [0; 500];
@@ -198,21 +246,24 @@ fn exhausted_value_pool_reclaims_a_neighbor_and_preserves_the_replacement_slot()
         let mut data = [0x55; 63];
         data[1..3].copy_from_slice(&[1, 0xff]);
         // Leave less than one full-sized value free.
-        for id in 0..(crate::device_pool::BYTES - crate::device_pool::ROW) / 60 {
+        for id in
+            0..(crate::device_pool::BYTES - crate::device_pool::ROW - crate::device_pool::PEER - 8)
+                / (60 + storage::HEADER)
+        {
             data[..2].copy_from_slice(&(0x100 + id as u16).to_le_bytes());
             report(c, 0, &data).unwrap();
         }
-        let short = [255, 2, 1, 7];
+        let short = [255, 8, 1, 7];
         let slot = report(c, 0, &short).unwrap();
         let used = c.state.used;
         c.state.changes.subscribe(true);
-        data[..2].copy_from_slice(&[255, 2]);
+        data[..2].copy_from_slice(&[255, 8]);
         assert_eq!(report(c, 0, &data), Some(slot));
         assert_eq!(&c.notify(slot).payload()[15..], data);
         assert_eq!((c.state.used, c.state.missed), (used - 1, 0));
         assert!(!c.state.changes.resync);
-        assert_eq!(report(c, 0, &[255, 2, 0]), Some(slot));
-        assert_eq!(&c.notify(slot).payload()[15..], &[255, 2, 0]);
+        assert_eq!(report(c, 0, &[255, 8, 0]), Some(slot));
+        assert_eq!(&c.notify(slot).payload()[15..], &[255, 8, 0]);
         assert_eq!(report(c, 0, &data), Some(slot));
         assert_eq!(c.state.used, used - 1);
     });

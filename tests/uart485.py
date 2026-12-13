@@ -44,7 +44,7 @@ def run(path, ram, fast):
     check(image, ram=ram, target=(485, 1))
     cpu = Uc(UC_ARCH_ARM, UC_MODE_ARM)
     if not ram:
-        cpu.mem_map(0, 96 * 1024)
+        cpu.mem_map(0, 256 * 1024)
     for a, n in [
         (0x40000000, 32768),
         (0x7FD00000, 8192),

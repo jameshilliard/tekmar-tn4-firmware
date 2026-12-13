@@ -1,12 +1,21 @@
 //! One statically reserved arena, owned by the foreground task. From low to high:
-//! blocks | free | status | physical route counters | inventory.
+//! blocks | free | status | presence | physical route counters | inventory.
 //! Each region is dense. References never survive a resize: block offsets count
 //! from the low end; the other indexes count back from their own region's end.
 use crate::inventory::{Device, NODES, SLOTS};
 use crate::tn4::PORT_COUNT;
 
-// Main SRAM after the 1024 keys, per-board protocol state and both stack reservations.
-pub(crate) const BYTES: usize = if PORT_COUNT == 4 { 16_164 } else { 15_580 };
+// Main SRAM after per-board protocol state and both stack reservations.
+pub(crate) const BYTES: usize = if PORT_COUNT == 4 { 22_816 } else { 22_532 };
+#[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
+#[repr(C)]
+pub(crate) struct Peer {
+    pub(crate) route: u8,
+    pub(crate) subnet: u8,
+    pub(crate) flags: u8,
+    pub(crate) last: [u8; 4],
+}
+pub(crate) const PEER: usize = size_of::<Peer>();
 pub(crate) const ROW: usize = 4 + 4 * size_of::<u32>();
 pub(crate) const ROUTES: usize = BYTES / ROW;
 const DEVICE: usize = size_of::<Device>();
@@ -25,6 +34,7 @@ pub(crate) struct DevicePool {
     pub(crate) used: u16,
     routes: u16,
     status: u16,
+    peers: u16,
     devices: u8,
     index: [u8; SLOTS], // one-based inventory row, zero if absent
 }
@@ -49,6 +59,7 @@ impl DevicePool {
         used: 0,
         routes: 0,
         status: 0,
+        peers: 0,
         devices: 0,
         index: [0; SLOTS],
     };
@@ -57,8 +68,51 @@ impl DevicePool {
         BYTES - usize::from(self.devices) * DEVICE
     }
 
-    fn status_end(&self) -> usize {
+    fn peers_end(&self) -> usize {
         self.routes_end() - self.len() * ROW
+    }
+
+    fn status_end(&self) -> usize {
+        self.peers_end() - usize::from(self.peers) * PEER
+    }
+
+    pub(crate) fn peers(&self) -> &[Peer] {
+        self.bytes
+            .get(self.status_end()..self.peers_end())
+            .and_then(|s| bytemuck::try_cast_slice(s).ok())
+            .unwrap_or_default()
+    }
+
+    pub(crate) fn peers_mut(&mut self) -> &mut [Peer] {
+        let range = self.status_end()..self.peers_end();
+        self.bytes
+            .get_mut(range)
+            .and_then(|s| bytemuck::try_cast_slice_mut(s).ok())
+            .unwrap_or_default()
+    }
+
+    pub(crate) fn push_peer(&mut self, row: Peer) -> Option<()> {
+        self.open(self.peers_end(), PEER)?;
+        self.peers += 1;
+        *self.peers_mut().last_mut()? = row;
+        Some(())
+    }
+
+    pub(crate) fn remove_peer(&mut self, i: usize) -> Option<()> {
+        let last = *self.peers().last()?;
+        *self.peers_mut().get_mut(i)? = last;
+        self.close(self.peers_end() - PEER, PEER)?;
+        self.peers -= 1;
+        Some(())
+    }
+
+    pub(crate) fn clear_peers(&mut self) {
+        if self
+            .close(self.status_end(), usize::from(self.peers) * PEER)
+            .is_some()
+        {
+            self.peers = 0;
+        }
     }
 
     // Keep shared address calculations out of the many Thumb-1 callers.
@@ -182,7 +236,7 @@ impl DevicePool {
 
     pub(crate) fn push(&mut self, path: [u8; 3]) -> Option<usize> {
         let i = self.len();
-        let end = self.status_end();
+        let end = self.peers_end();
         self.open(end, ROW)?;
         let row = self
             .bytes
@@ -215,7 +269,7 @@ impl DevicePool {
             }
         }
         let retired = self.len() - kept;
-        if retired != 0 && self.close(self.status_end(), retired * ROW).is_some() {
+        if retired != 0 && self.close(self.peers_end(), retired * ROW).is_some() {
             self.routes = kept as u16;
             self.generation = self.generation.wrapping_add(retired as u32);
         }
@@ -227,7 +281,7 @@ impl DevicePool {
         }
         let Some(last) = self
             .bytes
-            .get(self.status_end()..)
+            .get(self.peers_end()..)
             .and_then(|r| r.first_chunk::<ROW>())
             .copied()
         else {
@@ -235,7 +289,7 @@ impl DevicePool {
         };
         if let Some(row) = self.row_mut(i).and_then(|r| r.first_chunk_mut::<ROW>()) {
             row.copy_from_slice(&last);
-            if self.close(self.status_end(), ROW).is_some() {
+            if self.close(self.peers_end(), ROW).is_some() {
                 self.routes -= 1;
                 self.generation = self.generation.wrapping_add(1);
             }

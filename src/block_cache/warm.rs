@@ -217,7 +217,8 @@ impl Walk {
 
 impl Cache<'_> {
     pub(super) fn repair_row(&mut self, slot: usize, ms: u32) {
-        let Some(&key) = self.store.keys.get(slot) else {
+        let key = self.store.key(slot);
+        if key.route <= super::TOMBSTONE {
             return;
         };
         self.invalidate_probe(key.endpoint());
@@ -363,7 +364,9 @@ impl Cache<'_> {
                 w.master = w.master.or(self.routes.direct(port)).or(w.fallback);
             }
             w.loops |= surveys as u8;
-            self.state.presence.retry_probes(port as u8);
+            self.state
+                .presence
+                .retry_probes(self.store.pool_mut(), port as u8);
         }
         w.pause(ms, WALK_SLICE_MS);
         if w.pending.is_none() {
@@ -390,13 +393,16 @@ impl Cache<'_> {
         }) {
             return Some(Key::identity(Endpoint::at(port, subnet, 0)));
         }
-        if let Some(path) = self.state.presence.next_probe(port) {
+        if let Some(path) = self.state.presence.next_probe(self.store.pool_mut(), port) {
             return Some(Key::identity(path));
         }
-        if let Some(i) = w.repair.slots.checked_sub(1) {
-            w.repair.slots = i;
-            let i = usize::from(i);
-            let key = *self.store.keys.get(i)?;
+        if w.repair.slots != 0 {
+            let Some(i) = self.store.next(SLOTS - usize::from(w.repair.slots)) else {
+                w.repair.slots = 0;
+                return None;
+            };
+            w.repair.slots = (SLOTS - i - 1) as u16;
+            let key = self.store.key(i);
             if key.route > super::TOMBSTONE && key.port() == port && key.node() != 0 {
                 if key == Key::identity(key.endpoint()) {
                     self.store.walk_flag(i, true);
@@ -411,8 +417,17 @@ impl Cache<'_> {
         if w.left == 0 {
             return None;
         }
-        let i = usize::from(w.slot);
-        let key = *self.store.keys.get(i)?;
+        let start = usize::from(w.slot);
+        let i = self.store.next(start).unwrap_or(SLOTS);
+        if start != i {
+            w.invalidate();
+            w.left = w.left.saturating_sub((i - start) as u16);
+            w.slot = (i % SLOTS) as u16;
+            if w.left == 0 || i == SLOTS {
+                return None;
+            }
+        }
+        let key = self.store.key(i);
         if !self.store.needs_walk(i) || key.port() != port {
             w.next_slot();
             return None;

@@ -23,13 +23,14 @@ directly. A reset starts a new directory.
 
 ## Checking a quiet peer
 
-The shared directory has room for 31 logical sources per physical port.
+Presence shares the arena. The 31 nonzero wire node IDs per subnet do
+not limit the number of peers learned across different subnets.
 After **24 hours** of silence, the gateway checks the oldest eligible peer.
-Under [arena or slot pressure](block-cache.md#shared-device-storage), it
+Under [arena pressure](block-cache.md#shared-device-storage), it
 also checks peers quiet for **more than 150 seconds**. These intervals are
 cache policy, not tN4 deadlines. Reclaiming individual records does not
-require a probe or erase presence. If the presence directory itself fills,
-the oldest entry is retired immediately to admit the new peer. This is a
+require a probe or erase presence. If space cannot otherwise be
+reclaimed, the oldest other peer is retired to admit the new record. This is a
 capacity eviction, not evidence that a device stopped communicating.
 `cache_evictions` counts whole peers; `evicted_rows` counts block rows
 reclaimed individually or with a peer.
@@ -62,10 +63,13 @@ The mask includes the canonical port. Totals saturate at 32 bits; generation wra
 
 | Operation | Body or response |
 | --- | --- |
-| Request, empty | `00 capacity:u8 used:u8 generation:u32 uptime_seconds:u32 untracked_rx:u32 cache_evictions:u32 evicted_rows:u32 reporting:u8` |
-| Request, `01 index:u8` | Echo the request, then the row if occupied. Dense indices are not stable identifiers. |
+| Request, empty | `00 capacity:u16 used:u16 generation:u32 uptime_seconds:u32 untracked_rx:u32 cache_evictions:u32 evicted_rows:u32 reporting:u8` |
+| Request, `01 index:u16` | Echo the request, then the row if occupied. Dense indices are not stable identifiers. |
 | Update, `00` or `01` | Disable or enable shared lifecycle reporting; echoes the setting. |
 | Report | `kind:u8 generation:u32 uptime_seconds:u32`, followed by a row for new (1) or returned (2); resync (3) has no row. |
+
+Capacity is the theoretical row ceiling without other arena users. A live
+route also needs at least one physical counter record.
 
 Subscribe before reading the directory. Read stats, indices zero through
 `used - 1`, then stats again; retry if the generation changed. Normal RX

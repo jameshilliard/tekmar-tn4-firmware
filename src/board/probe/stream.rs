@@ -6,9 +6,7 @@ use super::super::transmit::Attempt;
 use super::matches::{self, Channel, Line, LineState};
 use super::{Capture, CaptureInput, INPUTS, TC, TIMERS, read};
 use core::mem::MaybeUninit;
-use tekmar_tn4_firmware::block_cache::{
-    Cache, Key, Layout, Routes, SLOTS, State, StatusCache, Store, Values,
-};
+use tekmar_tn4_firmware::block_cache::{Cache, Layout, Routes, State, StatusCache, Store};
 use tekmar_tn4_firmware::diagnostics::errors::{ALL_SOURCES, ErrorBook, HostError, LineError};
 use tekmar_tn4_firmware::diagnostics::timing::LinkTiming;
 use tekmar_tn4_firmware::tn4::{ALL_PORTS_MASK, LAST_PORT, PORT_COUNT};
@@ -99,16 +97,12 @@ impl BootResources {
         use crate::reset_resource;
         static mut DECODERS: [MaybeUninit<Channel>; PORT_COUNT] =
             [const { MaybeUninit::uninit() }; PORT_COUNT];
-        #[unsafe(link_section = ".bss.cache_state")]
-        static mut BLOCKS: [Key; SLOTS] = [Key::EMPTY; SLOTS];
-        #[unsafe(link_section = ".low_bss")]
-        static mut VALUES: Values = Values::EMPTY;
         static mut ROUTES: Routes = Routes::EMPTY;
         #[unsafe(link_section = ".low_bss")]
         static mut STATUS: StatusCache = StatusCache::new();
         #[unsafe(link_section = ".low_bss")]
         static mut LAYOUT: Layout = Layout::EMPTY;
-        #[unsafe(link_section = ".bss.cache_state")]
+        #[unsafe(link_section = ".low_bss")]
         static mut CACHE_STATE: State = State::EMPTY;
         #[cfg_attr(not(feature = "ram-trial"), unsafe(link_section = ".bss.inventory"))]
         static mut INVENTORY: Inventory = Inventory::new();
@@ -129,8 +123,6 @@ impl BootResources {
                 receivers: reset_resource(&raw mut DECODERS),
                 cache: Cache {
                     store: Store {
-                        keys: reset_resource(&raw mut BLOCKS),
-                        values: reset_resource(&raw mut VALUES),
                         layout: reset_resource(&raw mut LAYOUT),
                         inventory: reset_resource(&raw mut INVENTORY),
                     },

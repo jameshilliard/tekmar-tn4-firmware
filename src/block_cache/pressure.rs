@@ -1,24 +1,26 @@
 //! Cache admission runs only in the foreground. Every reclaim step either
 //! frees bytes or consumes a distinct directory slot; never wait for bus I/O.
-use super::{Cache, SLOTS, TOMBSTONE, status::Priority};
+use super::{Cache, Endpoint, SLOTS, TOMBSTONE, status::Priority, storage::HEADER};
 use crate::device_pool::{BYTES, ROW};
 use crate::diagnostics::traffic::Traffic;
 use crate::inventory::{AddressMove, Device, Observation};
-use crate::tn4::{PORT_COUNT, block, tx::Outcome};
+use crate::tn4::{block, tx::Outcome};
 
-// Even a fully populated inventory, presence directory and every possible
-// alias leave room for the largest retained and incoming wire records.
-const _: () = {
-    let claimed = super::presence::CAPACITY + super::routes::ALIAS_GROUPS * (PORT_COUNT - 1);
-    let fixed = crate::inventory::SLOTS * size_of::<Device>() + claimed * ROW;
-    assert!(
-        fixed + size_of::<Device>() + ROW + super::MAX_DATA + super::StatusCache::MAX_ROW < BYTES
-    );
-};
+// Stock inventory is indexed by connector and wire node. The other
+// regions, including presence, are reclaimable under hard pressure.
+const _: () = assert!(
+    crate::inventory::SLOTS * size_of::<Device>()
+        + ROW
+        + crate::device_pool::PEER
+        + HEADER
+        + super::MAX_DATA
+        + super::StatusCache::MAX_ROW
+        < BYTES
+);
 
 impl Cache<'_> {
     pub(super) fn refill_ready(&self) -> bool {
-        usize::from(self.state.used) < SLOTS && self.store.pool().free() >= super::MAX_DATA
+        self.store.pool().free() >= HEADER + super::MAX_DATA
     }
 
     /// Discard individual observations without reporting a live peer as gone.
@@ -36,9 +38,19 @@ impl Cache<'_> {
             if class > limit {
                 break;
             }
-            for step in 0..SLOTS {
-                let i = (start + step) % SLOTS;
-                let k = self.store.keys[i];
+            let mut cursor = start;
+            let mut stop = SLOTS;
+            loop {
+                let Some(i) = self.store.next(cursor).filter(|i| *i < stop) else {
+                    if stop != SLOTS || start == 0 {
+                        break;
+                    }
+                    cursor = 0;
+                    stop = start;
+                    continue;
+                };
+                cursor = i + 1;
+                let k = self.store.key(i);
                 if k.route <= TOMBSTONE || keep == Some(i) {
                     continue;
                 }
@@ -52,11 +64,10 @@ impl Cache<'_> {
                 if priority != class {
                     continue;
                 }
-                let size = self.store.value_len(i);
-                if bytes > 0 && size == 0 {
-                    continue;
-                }
-                self.state.presence.incomplete(k.endpoint());
+                let size = HEADER + self.store.value_len(i);
+                self.state
+                    .presence
+                    .incomplete(self.store.pool_mut(), k.endpoint());
                 self.remember_displaced(k);
                 self.invalidate_probe(k.endpoint());
                 self.state.changes.changed(i, true);
@@ -77,15 +88,19 @@ impl Cache<'_> {
         freed
     }
 
-    pub(super) fn block_slot(&mut self, key: super::Key) -> Option<usize> {
-        if let Some(i) = self.store.locate(key) {
-            return Some(i);
-        }
-        self.evict_blocks(0, None, Priority::Identity);
-        self.store.locate(key)
+    pub(super) fn make_room(&mut self, bytes: usize, route: Option<[u8; 3]>) -> Option<()> {
+        // Inventory admission can precede heard(), even for the oldest peer.
+        let owner =
+            route.map(|[port, subnet, node]| self.routes.resolve(Endpoint::at(port, subnet, node)));
+        self.reserve(bytes, None, owner)
     }
 
-    pub(super) fn make_room(&mut self, bytes: usize, keep: Option<usize>) -> Option<()> {
+    pub(super) fn reserve(
+        &mut self,
+        bytes: usize,
+        keep: Option<usize>,
+        owner: Option<Endpoint>,
+    ) -> Option<()> {
         // Reclaim only for an admissible wire record, never for a bogus
         // length. Every pass must reduce the outstanding deficit.
         if bytes > super::StatusCache::MAX_ROW {
@@ -111,8 +126,11 @@ impl Cache<'_> {
                 self.evict_sample(i)?;
                 continue;
             }
-            // Only possible with a pathologically large set of protected routes.
-            if !self.store.inventory.traffic.reclaim_route() {
+            // Only owned routes and presence records remain. Retire the
+            // oldest other owner and its counters as one membership change.
+            if let Some(path) = self.state.presence.oldest(self.store.pool(), owner) {
+                self.evict_peer(path);
+            } else if !self.store.inventory.traffic.reclaim_route() {
                 return None;
             }
         }
@@ -123,7 +141,7 @@ impl Cache<'_> {
         if let Some(path) = path
             && self.store.inventory.traffic.index(path).is_none()
         {
-            self.make_room(ROW, None);
+            self.make_room(ROW, Some(path));
         }
     }
 
@@ -154,7 +172,7 @@ impl Cache<'_> {
         if matches!(event, Observation::NeedSpace) {
             // The decoder requests space before mutating any device. Retry
             // this local observation once, never a bus transaction.
-            self.make_room(size_of::<Device>(), None)?;
+            self.make_room(size_of::<Device>(), Traffic::source(port, frame))?;
             event = self.store.inventory.observe(port, frame, seconds)?;
         }
         match event {

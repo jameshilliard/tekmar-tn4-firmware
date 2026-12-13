@@ -38,7 +38,8 @@ Debug information stays in the ELF, not in the binary loaded on the device.
 `make image` builds `482-early`, `482-late` and `485` under
 `target/images/` (ELF, `.bin` and `.hex` each). To build only one,
 use its Make target, for example `make image-485`. The linker
-limits flash to the first 96 KiB. The client checks the additional 32 KiB
+and image checker allow the full 256 KiB of LPC2146 application flash
+([UM10139, section 21.5](https://www.nxp.com/docs/en/user-guide/UM10139.pdf#page=301)). The client checks each additional 32 KiB
 sector before erasing anything: it must be blank or covered by a verified
 custom image with an erased tail. The build checks the LPC vector checksum,
 ARM entry addresses, code read protection word, size and HEX round trip.

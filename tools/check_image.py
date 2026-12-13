@@ -14,7 +14,7 @@ IMAGE_TARGETS = {name: t.value for name, t in TARGETS_BY_NAME.items()}
 
 
 def check(image: bytes, ram: bool = False, *, target: tuple[int, int], revision: str | None = None) -> None:
-    base, capacity = (0x40001000, 0x6000) if ram else (0, 0x18000)
+    base, capacity = (0x40001000, 0x6000) if ram else (0, 0x40000)
     if not 0x200 < len(image) <= capacity:
         raise ValueError("image outside the intended memory region")
     info = FirmwareInfo.decode(image[FIRMWARE_INFO_OFFSET:FIRMWARE_INFO_OFFSET + FIRMWARE_INFO.size])
