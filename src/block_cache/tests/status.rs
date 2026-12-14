@@ -46,6 +46,78 @@ fn directory(c: &mut Cache) -> [u8; 46] {
 }
 
 #[test]
+fn announcements_survive_without_accepting_commands_or_short_reports() {
+    check(|c| {
+        for (id, data) in [
+            (0x2ef, &[3][..]),
+            (0x2ff, &[2, 30, 0]),
+            (0x337, &[80]),
+            (0x37f, &[7]),
+        ] {
+            c.observe(0, &frame(id, 0, data), 1, true);
+            observe(c, 0, id, &data[..data.len() - 1], 2);
+            assert!(rows(c).is_empty());
+        }
+        for (id, data) in [
+            (0x2ef, &[3][..]),
+            (0x2ff, &[2, 30, 0, 77]),
+            (0x337, &[80]),
+            (0x37f, &[7]),
+        ] {
+            observe(c, 0, id, data, 3);
+        }
+        observe(c, 0, 0x337, &[79], 4);
+        let r = rows(c);
+        assert_eq!(r.len(), 4);
+        assert_eq!(&r[1][14..], &[2, 30, 0, 77]);
+        assert_eq!(&r[2][14..], &[79]);
+        assert_eq!(&directory(c)[40..44], &[2, 0, 2, 0]);
+    });
+}
+
+#[test]
+fn alternating_air_reports_keep_both_channels_only_for_the_current_role() {
+    check(|c| {
+        for (flags, t) in [(1, 3), (33, 4), (1, 5)] {
+            observe(c, 0, 0x36f, &[flags, 1, 2, t, 0, 0, 0, 0], t.into());
+        }
+        let r = rows(c);
+        assert_eq!(r.len(), 2);
+        assert_eq!((r[0][17], r[1][17]), (5, 4));
+        observe(c, 0, 0x36f, &[2; 7], 6);
+        assert_eq!(rows(c), r);
+        observe(c, 0, 0x36f, &[2; 8], 7);
+        assert_eq!(rows(c).len(), 1);
+        observe(c, 0, 0x36a, &[0x82, 2], 8);
+        observe(c, 0, 0x377, &[2; 13], 9);
+        assert_eq!(rows(c).len(), 2);
+        assert!(rows(c).iter().all(|r| r[12] != 0x6f));
+    });
+}
+
+#[test]
+fn dynamic_values_schedule_verification_without_changing_report_bytes() {
+    check(|c| {
+        observe(c, 0, 0x2e7, &id(107201, 1234), 1);
+        let sensor = c
+            .observe(0, &frame(0x2e7, 2, &[0x16, 0, 7, 1, 20, 6]), 2, false)
+            .unwrap();
+        let relay = c
+            .observe(0, &frame(0x2e7, 2, &[0x1b, 0, 1, 0]), 3, false)
+            .unwrap();
+        observe(c, 0, 0x1f2, &[1, 3, 0, 1, 1, 0], 4);
+        observe(c, 0, 0x36f, &[0, 3, 42, 20, 6, 9, 0, 0], 5);
+        assert!(c.store.trusted(sensor) && c.store.trusted(relay));
+        observe(c, 0, 0x1f2, &[1, 2, 0, 1, 1, 0], 6);
+        observe(c, 0, 0x36f, &[0, 3, 42, 21, 6, 9, 0, 0], 7);
+        assert_eq!(c.store.value(relay), Some((1, &[0][..], false)));
+        assert_eq!(c.store.value(sensor), Some((7, &[1, 20, 6][..], false)));
+        observe(c, 0, 0x2e7, &[0x1b, 0, 1, 100], 8);
+        assert_eq!(c.store.value(relay), Some((1, &[100][..], true)));
+    });
+}
+
+#[test]
 fn optional_scan_keys_yield_to_operating_state_even_when_recently_seen() {
     check(|c| {
         for i in 0..u8::MAX {

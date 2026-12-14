@@ -27,6 +27,26 @@ pub(super) fn kind(id: u32) -> u32 {
     }
 }
 
+pub(super) fn is_air(id: u32) -> bool {
+    matches!(
+        id,
+        message::AIR_GROUP_MEMBER_STATUS
+            | message::AIR_GROUP_MASTER_STATUS
+            | message::AIR_GROUP_CONFIG
+    )
+}
+
+pub(super) fn air_role(id: u32, data: &[u8]) -> Option<u8> {
+    let flags = *data.first()?;
+    let group = flags & message::AIR_GROUP_MASK;
+    match id {
+        message::AIR_GROUP_MEMBER_STATUS => Some(group),
+        message::AIR_GROUP_MASTER_STATUS => Some(group | message::AIR_CONFIG_MASTER),
+        message::AIR_GROUP_CONFIG => Some(group | (flags & message::AIR_CONFIG_MASTER)),
+        _ => None,
+    }
+}
+
 /// Wire order of the occupancy counters in the Normal status header.
 #[repr(usize)]
 pub(super) enum Family {
@@ -49,8 +69,18 @@ pub(super) fn family(id: u32) -> Family {
         | message::RH_REPORT
         | MODE_SYNC => Family::Air,
         STAGE | DEMAND | HEARTBEAT => Family::Demand,
-        TANK | DHW | PLANT_OUTPUT | MIXING_PRESENT | MIXING | LOOP | MASTER => Family::Plant,
+        TANK
+        | DHW
+        | PLANT_OUTPUT
+        | MIXING_PRESENT
+        | MIXING
+        | LOOP
+        | MASTER
+        | message::MAXIMUM_BOILER_PERCENT
+        | message::WATER_CYCLE_START => Family::Plant,
         message::ZONE_SYNC_ADJUSTMENT
+        | message::NETWORK_LOCK
+        | message::SCENE_REPORT
         | message::OUTDOOR_TEMPERATURE_REPORT
         | message::REAL_TIME_CLOCK_REPORT
         | message::MASTER_PRESENT
@@ -91,6 +121,11 @@ pub(super) fn selector(id: u32, data: &[u8]) -> Option<u32> {
             u32::from(flags & 3)
         }
         (ACCESS, [flags, ..]) if flags & status::ACCESS_QUERY == 0 => 0,
+        (
+            message::NETWORK_LOCK | message::MAXIMUM_BOILER_PERCENT | message::WATER_CYCLE_START,
+            [_, ..],
+        )
+        | (message::SCENE_REPORT, [_, _, _, ..]) => 0,
         (WWSD, [_, ..]) | (DHW, [_, _, _, _, ..]) | (MIXING_PRESENT, [_, _, ..]) => 0,
         (LOOP | MASTER, _) if n >= 9 => 0,
         (MIXING, _) if n >= 7 => 0,
@@ -107,7 +142,9 @@ pub(super) fn selector(id: u32, data: &[u8]) -> Option<u32> {
         (message::SETPOINT_STATUS, _) if n >= size::SETPOINT_STATUS => 0,
         (message::FAN_DUCT_STATUS, _) if n >= size::FAN_DUCT_STATUS => 0,
         (message::SLAB_STATUS, _) if n >= size::SLAB_STATUS => 0,
-        (message::AIR_GROUP_MEMBER_STATUS, _) if n >= size::AIR_GROUP_MEMBER_STATUS => 0,
+        (message::AIR_GROUP_MEMBER_STATUS, [flags, ..]) if n >= size::AIR_GROUP_MEMBER_STATUS => {
+            u32::from(flags & message::AIR_MEMBER_COOL)
+        }
         (message::AIR_GROUP_MASTER_STATUS, _) if n >= size::AIR_GROUP_MASTER_STATUS => 0,
         _ => return None,
     })

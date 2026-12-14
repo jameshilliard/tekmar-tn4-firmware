@@ -7,7 +7,7 @@ use crate::block_cache::{Cache, Endpoint, Key, SLOTS, TOMBSTONE, warm::REPAIR_DE
 use crate::inventory::DEVICE_TTL_SECONDS;
 use crate::normal_read::Query;
 use crate::tn4::{
-    message, snowmelt,
+    block, message, snowmelt,
     status::{ACCESS_QUERY, StatusService},
     tx::Request,
 };
@@ -27,6 +27,11 @@ const STAGE_REPLY_MS: u32 = 15_000;
 const BLOCK_SPACING_MS: u32 = 12_000;
 const BLOCK_START_MS: u32 = 180_000;
 const THERMOSTAT_NODES: u8 = 24;
+const IO_RELAY: u8 = 1;
+const W1_CHANNEL: u8 = 0;
+const ROOM_SENSOR: u8 = 1;
+const SENSOR_ROLE_AND_VALUE: u8 = 0b111;
+const FIRST_RELAY: u8 = 1;
 const HUMIDITY_SENSOR_ENABLE: u8 = 0xa8;
 const ZONE_ID: u8 = 0xc0;
 const SENSOR_ID: u8 = 0xc1;
@@ -57,6 +62,54 @@ const STAGE_START: usize = LINE.len();
 const DEVICE_START: usize = STAGE_START + SLOTS;
 const OBSERVED_START: usize = DEVICE_START + 2 * SLOTS;
 const END: usize = OBSERVED_START + CAPACITY;
+
+#[derive(Clone, Copy, PartialEq)]
+enum Reading {
+    Air([u8; 2]),
+    Relay(bool),
+}
+
+impl Reading {
+    fn parse(path: Endpoint, id: u32, data: &[u8]) -> Option<Self> {
+        if let (message::AIR_GROUP_MEMBER_STATUS, [_, _, _, lo, hi, ..]) = (id, data) {
+            return Some(Self::Air([*lo, *hi]));
+        }
+        let [subnet, node, W1_CHANNEL, rest @ ..] = data else {
+            return None;
+        };
+        if *subnet != path.subnet || *node != path.node() {
+            return None;
+        }
+        let value = match id {
+            IO_REPLY | IO_CHANGE => rest,
+            IO_DISCOVERY => rest.get(super::IO_LABEL_END - super::IO_ADDRESS..)?,
+            _ => return None,
+        };
+        match value {
+            [IO_RELAY, active @ 0..=1, 0, ..] => Some(Self::Relay(*active != 0)),
+            _ => None,
+        }
+    }
+
+    fn block(self) -> u8 {
+        match self {
+            Self::Air(_) => block::ONBOARD_SENSOR,
+            Self::Relay(_) => block::RELAY_STATUS,
+        }
+    }
+
+    fn differs(self, mask: u8, data: &[u8]) -> bool {
+        match (self, data) {
+            (Self::Air(word), [ROOM_SENSOR, lo, hi, ..]) => {
+                mask & SENSOR_ROLE_AND_VALUE == SENSOR_ROLE_AND_VALUE && word != [*lo, *hi]
+            }
+            (Self::Relay(on), [level @ 0..=100, ..]) => {
+                mask & FIRST_RELAY != 0 && on != (*level != 0)
+            }
+            _ => false,
+        }
+    }
+}
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum BlockPace {
@@ -206,14 +259,60 @@ impl Cache<'_> {
         let [a, b, c, j, k, _] = self.identity(path)?;
         Some((u32::from_le_bytes([a, b, c, 0]), u16::from_le_bytes([j, k])))
     }
+    fn known_thermostat(&self, path: Endpoint) -> bool {
+        matches!(
+            self.product_and_j(path),
+            Some((107201, 1234) | (105102, 1222 | 1336))
+        )
+    }
+
+    /// A changed reading can precede the corresponding addressed block.
+    /// Recheck that block through the normal paced repair path, never edit it.
+    pub(super) fn check_reading(
+        &mut self,
+        path: Endpoint,
+        id: u32,
+        data: &[u8],
+        old: Option<usize>,
+    ) {
+        if path.node() == 0
+            || !matches!(
+                id,
+                message::AIR_GROUP_MEMBER_STATUS | IO_CHANGE | IO_REPLY | IO_DISCOVERY
+            )
+            || !self.known_thermostat(path)
+        {
+            return;
+        }
+        let Some(reading) = Reading::parse(path, id, data) else {
+            return;
+        };
+        if old.and_then(|i| self.sample(i)).is_some_and(|s| {
+            !s.suspect()
+                && self
+                    .payload(s)
+                    .and_then(|d| Reading::parse(path, s.id(), d))
+                    == Some(reading)
+        }) {
+            return;
+        }
+        let key = Key {
+            block: [reading.block(), 0],
+            ..Key::identity(path)
+        };
+        if let Some(i) = self.entry(key)
+            && let Some((mask, bytes, true)) = self.store.value(i)
+            && reading.differs(mask, bytes)
+        {
+            self.repair_row(i, self.state.presence.seconds().wrapping_mul(1000));
+        }
+    }
+
     fn stage_refresh(&self, port: usize, slot: usize) -> Option<Request> {
         let p = self.live_identity(port, slot)?;
         if p.node() > THERMOSTAT_NODES
             || self.routes.direct(port).is_some_and(|s| s != p.subnet)
-            || !matches!(
-                self.product_and_j(p)?,
-                (107201, 1234) | (105102, 1222 | 1336)
-            )
+            || !self.known_thermostat(p)
         {
             return None;
         }

@@ -160,6 +160,57 @@ fn topology_and_identity_are_both_required_and_loop_addresses_stay_distinct() {
 }
 
 #[test]
+fn confirming_routes_reconciles_status_without_losing_channels_or_snow_keys() {
+    check(|c| {
+        topology(c);
+        for channel in 0..6 {
+            for p in 0..=1 {
+                peer(
+                    c,
+                    p,
+                    0x21,
+                    4,
+                    0x1f5,
+                    &[0x21, 4, channel, 6, 87, 49, 0, 0, 0, 0, 1, 0, 0],
+                );
+            }
+        }
+        peer(c, 0, 0x21, 4, 0x17e, &[9, 2, 0x19, 1, 0, 0x22, 2, 0]);
+        peer(c, 1, 0x21, 4, 0x17e, &[9, 2, 0x19, 1, 0, 0x23, 3, 0]);
+        peer(c, 1, 0x21, 4, 0x337, &[80]);
+        for p in 0..=1 {
+            peer(c, p, 0x21, 4, 0x1f3, &[0x21, 4, 6, 1, p, 0]);
+            peer(c, p, 0x21, 4, 0x36f, &[1 + (p << 5) + p; 8]);
+            report(c, p, ID);
+        }
+        let records = super::status::rows(c);
+        let here = records
+            .iter()
+            .filter(|r| r[11] == 4)
+            .collect::<Vec<_, 16>>();
+        assert_eq!(here.len(), 11);
+        assert!(here.iter().all(|r| r[9] == 0));
+        assert_eq!(
+            here.iter().filter(|r| r[8] == 0 && r[12] == 0xf5).count(),
+            6
+        );
+        assert_eq!(here.iter().filter(|r| r[12] == 0x7e).count(), 3);
+        assert!(here.iter().any(|r| r[8] == 1 && r[12] == 0xf3));
+        assert!(
+            c.state
+                .presence
+                .needs_io(c.store.pool(), Endpoint::at(0, 0x21, 4))
+        );
+        peer(c, 1, 0x21, 4, 0x1f2, &[0x21, 4, 6, 1, 1, 0]);
+        peer(c, 1, 0x21, 4, 0x17e, &[9, 1, 0x23, 4, 0]);
+        let updated = super::status::rows(c);
+        assert_eq!(updated.len(), records.len());
+        assert!(updated.iter().all(|r| r[8] == 0));
+        assert!(updated.iter().any(|r| r[14..] == [9, 1, 0x23, 4, 0]));
+    });
+}
+
+#[test]
 fn conflicting_old_observations_are_not_published_as_current() {
     check(|c| {
         topology(c);

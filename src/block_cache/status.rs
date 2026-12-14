@@ -297,6 +297,89 @@ impl Cache<'_> {
         self.retire_where(&|p, id, _| p == path && id == snowmelt::REPORT);
     }
 
+    fn air_role(&self, path: Endpoint) -> Option<u8> {
+        self.samples().find_map(|(_, s)| {
+            if self.path(s) != path {
+                return None;
+            }
+            reports::air_role(s.id(), self.payload(s)?)
+        })
+    }
+
+    // A forwarding path can be confirmed after discovery. Reuse both sets of
+    // packed records without allocating or manufacturing a new observation.
+    #[inline(never)]
+    pub(super) fn merge_status(&mut self, home: Endpoint, via: Endpoint) {
+        if let (Some(a), Some(b)) = (self.air_role(home), self.air_role(via))
+            && a != b
+        {
+            self.retire_where(&|p, id, _| (p == home || p == via) && reports::is_air(id));
+        }
+        let mut changed = false;
+        let mut cursor = 0;
+        while let Some(i) = Page::next(&self.status.pages, cursor) {
+            cursor = i + 1;
+            let Some(s) = self.sample(i).filter(|s| self.path(*s) == via) else {
+                continue;
+            };
+            changed = true;
+            let snow = self.snow(s);
+            let data = snow
+                .as_ref()
+                .map(|v| v.as_slice())
+                .or_else(|| self.payload(s));
+            let other = data
+                .and_then(|d| selector(s.id(), d))
+                .and_then(|key| self.find_sample(home, s.id(), key));
+            if let Some(j) = other
+                && let Some(mut direct) = self.sample(j)
+            {
+                let same = s.id() == direct.id()
+                    && (s.tag ^ direct.tag) & IO_METADATA == 0
+                    && if let Some(d) = snow {
+                        self.snow(direct) == Some(d)
+                    } else {
+                        self.payload(direct) == data
+                    };
+                if same {
+                    let now = self.state.presence.seconds();
+                    if now.wrapping_sub(s.seen) < now.wrapping_sub(direct.seen) {
+                        direct.seen = s.seen;
+                    }
+                    direct.tag |= s.tag & SUSPECT;
+                } else {
+                    // No trustworthy ordering across formerly independent paths.
+                    direct.tag |= CAPTURE_GAP;
+                }
+                self.write_header(direct);
+                self.remove_sample(i);
+                if direct.suspect() {
+                    self.queue_repair(home, j, direct.id());
+                }
+            } else if s.group().is_none()
+                && let Some(route) = self
+                    .store
+                    .pool_mut()
+                    .status_mut(s.offset)
+                    .and_then(|d| d.get_mut(PREFIX))
+            {
+                *route = home.route;
+            }
+            if other.is_none() && s.suspect() {
+                self.queue_repair(home, i, s.id());
+            }
+        }
+        // Inline snow keys share a path. Move it only after checking every key.
+        for group in &mut self.status.groups {
+            if group.path == via {
+                group.path = home;
+            }
+        }
+        if changed {
+            self.status.changes.invalidated();
+        }
+    }
+
     pub(super) fn status_gap(&mut self, port: usize) {
         self.mark_status(CAPTURE_GAP, &|p, routes| {
             routes.includes_port(p, port as u8)
@@ -319,16 +402,19 @@ impl Cache<'_> {
                     self.write_header(s);
                     changed = true;
                 }
-                let path = self.path(s);
-                if kind(s.id()) == reports::IO_REPLY {
-                    self.state.presence.mark_io(self.store.pool_mut(), path);
-                }
-                self.prioritize(path, i);
+                self.queue_repair(self.path(s), i, s.id());
             }
         }
         if changed {
             self.status.changes.invalidated();
         }
+    }
+
+    fn queue_repair(&mut self, path: Endpoint, i: usize, id: u32) {
+        if kind(id) == reports::IO_REPLY {
+            self.state.presence.mark_io(self.store.pool_mut(), path);
+        }
+        self.prioritize(path, i);
     }
 
     fn find_sample(&self, path: Endpoint, id: u32, key: u32) -> Option<usize> {
@@ -445,7 +531,11 @@ impl Cache<'_> {
         let Some(key) = selector(id, data) else {
             return;
         };
+        if let Some(role) = reports::air_role(id, data) {
+            self.retire_prior_role(path, role);
+        }
         let existing = self.find_sample(path, id, key);
+        self.check_reading(path, id, data, existing);
         let mut sample = Sample {
             seen: now,
             tag: id as u16,
@@ -500,6 +590,21 @@ impl Cache<'_> {
             self.status.missed = self.status.missed.saturating_add(1);
             if existing.is_some() {
                 self.status.changes.invalidated();
+            }
+        }
+    }
+
+    fn retire_prior_role(&mut self, path: Endpoint, role: u8) {
+        let mut cursor = 0;
+        while let Some(i) = Page::next(&self.status.pages, cursor) {
+            cursor = i + 1;
+            if let Some(s) = self.sample(i)
+                && self.path(s) == path
+                && let Some(data) = self.payload(s)
+                && reports::air_role(s.id(), data).is_some_and(|old| old != role)
+            {
+                self.remove_sample(i);
+                self.status.changes.changed(i, true);
             }
         }
     }

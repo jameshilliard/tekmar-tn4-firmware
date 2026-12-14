@@ -317,9 +317,8 @@ impl Cache<'_> {
         self.invalidate_probe(home);
         self.invalidate_probe(via);
         self.forget_hints(via.port(), Some((via.subnet, via.node())));
-        // Samples from routes that were independent until now have no common ordering.
-        self.retire_where(&|p, _, _| p == via || p == home);
         self.state.presence.merge(self.store.pool_mut(), home, via);
+        self.merge_status(home, via);
         let mut removed = 0;
         let mut cursor = 0;
         while let Some(i) = self.store.next(cursor) {

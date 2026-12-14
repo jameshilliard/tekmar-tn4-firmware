@@ -8,7 +8,7 @@ Normal directory; returning to Normal starts acquisition again.
 
 ## Status request coverage
 
-The directory accepts 33 tN4 report IDs. Ten request/reply pairs support
+The directory accepts 37 tN4 report IDs. Ten request/reply pairs support
 both host reads and the MCU sweep. Two more IDs have a different path:
 `1F2` shares its value with a channel read and `367` can be refreshed
 by a line-wide burst. IDs below are hexadecimal, not block numbers.
@@ -26,17 +26,19 @@ by a line-wide burst. IDs below are hexadecimal, not block numbers.
 
 ### Reports without a verified read
 
-The remaining 21 IDs are listen-only for the MCU. Some individual fields
+The remaining 25 IDs are listen-only for the MCU. Some individual fields
 have other sources, but none establishes the entire report.
 
 | tN4 report IDs | What to listen for |
 | --- | --- |
 | `173`, `23F`, `24F` | Tank, domestic hot water and plant output status. |
+| `337`, `37F` | Maximum boiler percentage and most recent water cycle start. Neither is a measurement of the current firing rate. |
 | `347`, `34F`, `3CE`, `3CF` | Mixing module presence and readings, plant loop and master operating status. |
 | `20F`, `22F`, `25F`, `26F` | Setpoint group enable, setpoint, fan/duct and slab status. A group command is not a read. |
 | `2F7`, `303` | Schedule status and mode synchronization. Stored event times and configured mode do not establish the current phase or synchronized state. |
+| `2EF`, `2FF` | Last network lock and scene announcements by source. A scene announcement does not establish the current state of every participant. |
 | `363`, `3C7` | General demand and relay heartbeat. A stage report is not general demand; a heartbeat is not a relay position. |
-| `36A`, `36F`, `377` | Air-group master configuration, member and master status. [Addressed thermostat readings](tn4-blocks.md#comparing-blocks-with-air-group-status) cover only part of a member report. |
+| `36A`, `36F`, `377` | Air-group configuration, member and master status. Heat and cool member samples are independent. A change in group or role retires the old channels. [Addressed thermostat readings](tn4-blocks.md#comparing-blocks-with-air-group-status) cover only part of a member report. |
 | `393`, `394` | Apparent member and master status. The responding equipment is unconfirmed. |
 | `3D7` | Network faults, including explicit clears. Silence does not clear a fault. |
 
@@ -107,6 +109,12 @@ changes retire the affected rows; changing a snowmelt group or application
 does not clear unrelated faults. Repeated identical observations refresh
 the MCU timestamp without generating a UART delta.
 
+When [forwarding is confirmed](block-cache.md), the gateway keeps unique
+samples on the direct path and combines identical ones. If the same key
+disagrees across paths, the direct copy is marked suspect and prioritized
+for repair. Incompatible air-group roles retire just the air reports.
+An invalidation prompts clients to reread the directory, not the bus.
+
 ## UART directory
 
 tRPC `544BF019`, Normal feature bit 19. Multibyte integers are little-endian.
@@ -129,7 +137,8 @@ other.
 A row is `slot:u16 generation:u32 observed_seconds:u32 flags:u8
 port:u8 subnet:u8 node:u8 message_id:u16 payload...`. A snowmelt row is
 normalized to one address, count 1 and one key/word; other rows carry the
-peer's payload. Bit 0 of flags marks a capture gap. Bit 1 means the last
+peer's payload. Bit 0 marks a capture gap or uncertain continuity across
+a route merge. Bit 1 means the last
 seven bytes are **not** part of the peer payload: they contain a retained
 channel count and six label bytes from `1F5`, only for `1F2` or `1F3`.
 Keep the latest report ID and any extension. Do not carry metadata

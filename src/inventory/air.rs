@@ -1,11 +1,11 @@
 //! Air-group master/member observations. The master's inhibit code is gateway-wide.
 use super::codes::{demand, setback};
 use crate::tn4::message;
+use message::{
+    AIR_CONFIG_MASTER as GROUP_MASTER, AIR_GROUP_MASK as GROUP_MASK, AIR_MEMBER_COOL as MEMBER_COOL,
+};
 const INDEXED_GROUPS: usize = 17;
-const GROUP_MASK: u8 = 0x1f;
-const GROUP_MASTER: u8 = 1 << 7;
 const ROLE_MASK: u8 = GROUP_MASK | GROUP_MASTER;
-const MEMBER_COOL: u8 = 1 << 5;
 const MASTER_INHIBIT_SHIFT: u8 = 5;
 const MASTER_INHIBIT_MASK: u8 = 3;
 const INHIBIT_HEAT: u8 = 1;

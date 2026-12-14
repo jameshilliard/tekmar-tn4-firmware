@@ -46,6 +46,13 @@ start another pass for the affected endpoint. UART clients
 need neither start a scan nor remain connected. The read plan is generated
 from the Python client's model catalog; it is not a capability declaration.
 
+On identified 532 and 553 thermostats, a changed air member reading or
+local channel-zero relay sample can disagree with the room sensor in
+`16` or first output in `1B`. The gateway schedules a paced recheck of
+the affected supported block and withdraws the suspect value. It never
+constructs a block reply from telemetry. Repeated identical operating
+samples do not start a new repair.
+
 An endpoint starts out port-specific. To associate a forwarded path, the
 gateway must see the same nonzero subnet and node, matching complete product,
 J and revision fields on both paths, and compatible MasterPresent loop maps.
