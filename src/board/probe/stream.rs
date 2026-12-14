@@ -854,10 +854,7 @@ pub(crate) async fn run(resources: BootResources) -> ! {
                             }
                         } else if let Some(call) = Call::parse(packet) {
                             if !raw
-                                && matches!(
-                                    call.method,
-                                    method::SET_BRIDGE_MODE | method::ENTER_FIRMWARE_UPDATE
-                                )
+                                && (call.method == method::SET_BRIDGE_MODE || call.requests_rom())
                                 && call.service == service::UPDATE
                             {
                                 for (p, line) in sending.iter_mut().enumerate() {
@@ -1090,8 +1087,7 @@ pub(crate) async fn run(resources: BootResources) -> ! {
                                     _,
                                 ) => call.error(BridgeError::InvalidRequest),
                                 _ => {
-                                    let management = if call.method == method::ENTER_FIRMWARE_UPDATE
-                                    {
+                                    let management = if call.requests_rom() {
                                         critical_section::with(|cs| {
                                             let reply = call.management(
                                                 raw,

@@ -124,13 +124,15 @@ def run(path, ram, fast):
             (dll, dlm),
         )
         if stage in ("mode", "normal", "isp"):
-            method = EXT + (5 if stage == "isp" else 2)
+            method = EXT + (0x1b if stage == "isp" else 2)
             busy = (6, rpc(3, EXT + 6, struct.pack("<IB", method, 1)))
+            if stage == "isp":
+                busy = (6, rpc(3, method, b"\x03abcdefgh"))
             if busy in packets:
                 packets.remove(busy)
                 call(
                     method,
-                    {"mode": b"\1\1", "normal": bytes(2), "isp": b""}[stage],
+                    {"mode": b"\1\1", "normal": bytes(2), "isp": b"\x01abcdefgh"}[stage],
                     True,
                 )
         if stage == "rate" and now > 450000:
@@ -256,7 +258,7 @@ def run(path, ram, fast):
             next_stage("normal")
         elif stage == "normal" and reply(EXT + 2, bytes(2), True):
             raw = False
-            call(EXT + 5, update=True)
+            call(EXT + 0x1b, b"\x01abcdefgh", update=True)
             next_stage("isp")
 
     def gpio_write(_, off, size, value, data):
@@ -350,7 +352,7 @@ def run(path, ram, fast):
 
     def iap(uc, *_):
         nonlocal done
-        assert not rx and stage == "isp" and reply(EXT + 5, b"", True)
+        assert not rx and stage == "isp" and reply(EXT + 0x1b, b"\x01abcdefgh", True)
         assert uc.mem_read(uc.reg_read(UC_ARM_REG_R0), 4) == struct.pack("<I", 57)
         assert uc.mem_read(0xE01FC080, 4) == bytes(4)  # PLL disconnected
         assert uc.mem_read(0xE01FC000, 4) == bytes(4)  # MAM disabled for ISP

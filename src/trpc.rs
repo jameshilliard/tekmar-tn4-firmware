@@ -44,6 +44,10 @@ const FEATURE_BLOCK_CACHE: u32 = 1 << 17;
 const FEATURE_PRESENCE: u32 = 1 << 18;
 const FEATURE_STATUS_CACHE: u32 = 1 << 19;
 const FEATURE_CLIENT_PRESENCE: u32 = 1 << 20;
+const FEATURE_UPDATE_SESSION: u32 = 1 << 21;
+const UPDATE_ACQUIRE: u8 = 1;
+const UPDATE_COMPLETE: u8 = 2;
+const UPDATE_BUSY: u8 = 3;
 const CLIENT_JOIN: u8 = 1;
 const CLIENT_PRESENT: u8 = 2;
 const CLIENT_LEAVE: u8 = 3;
@@ -203,6 +207,21 @@ impl<'a> Call<'a> {
         self.response(BRIDGE_ERROR, &body)
     }
 
+    pub fn requests_rom(&self) -> bool {
+        self.service == UPDATE
+            && match self.method {
+                ENTER_FIRMWARE_UPDATE => self.body.is_empty(),
+                UPDATE_SESSION => self.update_owner(UPDATE_ACQUIRE).is_some(),
+                _ => false,
+            }
+    }
+
+    fn update_owner(&self, phase: u8) -> Option<&[u8; 8]> {
+        let (action, rest) = self.body.split_first()?;
+        let owner: &[u8; 8] = rest.try_into().ok()?;
+        (*action == phase && *owner != [0; 8]).then_some(owner)
+    }
+
     pub fn management(&self, raw: bool, busy: bool) -> Option<Reply> {
         let reply = match (self.service, self.method) {
             (REQUEST, BRIDGE_CAPABILITIES) if self.body.is_empty() => self.response(
@@ -230,7 +249,8 @@ impl<'a> Call<'a> {
                         | FEATURE_BLOCK_CACHE
                         | FEATURE_PRESENCE
                         | FEATURE_STATUS_CACHE
-                        | FEATURE_CLIENT_PRESENCE)
+                        | FEATURE_CLIENT_PRESENCE
+                        | FEATURE_UPDATE_SESSION)
                         .to_le_bytes()[2],
                 ],
             ),
@@ -243,16 +263,25 @@ impl<'a> Call<'a> {
                 Reply::report(CLIENT_PRESENCE, self.body)
             }
             (_, CLIENT_PRESENCE) => self.error(BridgeError::InvalidRequest),
-            (UPDATE, ENTER_FIRMWARE_UPDATE) if self.body.is_empty() => {
-                if busy {
-                    self.error(BridgeError::Busy)
-                } else {
-                    let mut reply = self.response(self.method, &[]);
-                    reply.after_drain = AfterDrain::EnterRom;
-                    reply
-                }
+            (UPDATE, UPDATE_SESSION) if self.update_owner(UPDATE_COMPLETE).is_some() => {
+                self.ok(self.body)
             }
-            (_, BRIDGE_CAPABILITIES | FIRMWARE_BUILD | ENTER_FIRMWARE_UPDATE) => {
+            _ if self.requests_rom() => {
+                if busy {
+                    if let Some(owner) = self.update_owner(UPDATE_ACQUIRE) {
+                        let mut status = [UPDATE_BUSY; 9];
+                        status[1..].copy_from_slice(owner);
+                        return Some(self.ok(&status));
+                    }
+                    return Some(self.error(BridgeError::Busy));
+                }
+                // The reboot boundary stops command dispatch before this
+                // grant is drained. A second owner cannot receive a grant.
+                let mut reply = self.ok(self.body);
+                reply.after_drain = AfterDrain::EnterRom;
+                reply
+            }
+            (_, BRIDGE_CAPABILITIES | FIRMWARE_BUILD | ENTER_FIRMWARE_UPDATE | UPDATE_SESSION) => {
                 self.error(BridgeError::InvalidRequest)
             }
             _ => return None,
@@ -324,6 +353,39 @@ mod tests {
             reply.payload(),
             call.error(BridgeError::InvalidRequest).payload()
         );
+    }
+
+    #[test]
+    fn only_the_granted_session_enters_rom() {
+        let request = |body: &[u8], busy| {
+            Call {
+                service: UPDATE,
+                method: UPDATE_SESSION,
+                body,
+            }
+            .management(false, busy)
+            .unwrap()
+        };
+        let busy = request(b"\x01abcdefgh", true);
+        assert_eq!(busy.after_drain, AfterDrain::Continue);
+        assert_eq!(busy.payload(), b"\x03\x1b\xf0KT\x03abcdefgh");
+        let grant = request(b"\x01abcdefgh", false);
+        assert_eq!(grant.after_drain, AfterDrain::EnterRom);
+        assert_eq!(grant.payload(), b"\x03\x1b\xf0KT\x01abcdefgh");
+        let done = request(b"\x02abcdefgh", true);
+        assert_eq!(done.after_drain, AfterDrain::Continue);
+        assert_eq!(done.payload(), b"\x03\x1b\xf0KT\x02abcdefgh");
+        for body in [
+            &[1u8][..],
+            &[0; 9],
+            b"\x01\0\0\0\0\0\0\0\0",
+            &[3; 9],
+            &[1; 10],
+        ] {
+            let reply = request(body, false);
+            assert_eq!(reply.after_drain, AfterDrain::Continue);
+            assert_eq!(reply.payload()[1..5], BRIDGE_ERROR.to_le_bytes());
+        }
     }
 
     #[test]

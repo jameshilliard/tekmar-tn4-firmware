@@ -685,7 +685,7 @@ def run(path, ram, fast=False, *, board, normal_reads=False, client_script=None,
                         extension(14, bytes.fromhex("00ab18"))
                         for p in range(5):
                             extension(3, bytes([p]))
-                    extension(5, update=True)
+                    extension(0x1b, b"\x01abcdefgh", True)
                     at_line_rate()
                 if jump_at is not None and clock >= jump_at:
                     jump_at = None
@@ -1559,7 +1559,7 @@ def run(path, ram, fast=False, *, board, normal_reads=False, client_script=None,
                 # interrupt the transmission to satisfy an idempotent mode switch.
                 assert retry_mode_at is None and not raw_mode
                 retry_mode_at = clock + 250_000
-            elif method == 0x544BF006 and data[5:] == bytes.fromhex("05f04b54 01"):
+            elif (method == 0x544BF006 and data[5:] == bytes.fromhex("05f04b54 01")) or data == bytes.fromhex("031bf04b54 03") + b"abcdefgh":
                 assert phase in ("isp-during-flag", "enter-update") and retry_isp_at is None
                 if phase == "isp-during-flag":
                     phase = "isp-after-flag"
@@ -1823,7 +1823,7 @@ def run(path, ram, fast=False, *, board, normal_reads=False, client_script=None,
                         if packet == (6, bytes.fromhex("0302f04b540101")):
                             raw_mode = decoder.literal_header = True
                     elif confirming_boot:
-                        assert packet == (6, bytes.fromhex("0401f04b54080005bffe1f"))
+                        assert packet == (6, bytes.fromhex("0401f04b54080005bffe3f"))
                         confirming_boot = False
                         incoming.extend(queued)
                     else:
@@ -1867,14 +1867,14 @@ def run(path, ram, fast=False, *, board, normal_reads=False, client_script=None,
         return
     if baud_trial:
         version = bytes.fromhex("048f0100000300")
-        caps = bytes.fromhex("0401f04b54080005bffe1f")
+        caps = bytes.fromhex("0401f04b54080005bffe3f")
         mask = bytes.fromhex("040bf04b5401") + bytes(20)
         responses = [(rate, data) for rate, kind, data in baud_packets if kind == 6 and data[0] != 2]
         trace_set = bytes.fromhex("030bf04b5401")
         assert responses == [(313, version), (313, version), (313, trace_set), (16, version),
                              (16, caps), (312, trace_set), (312, mask),
                              (312, bytes.fromhex("0302f04b540101")),
-                             (16, bytes.fromhex("0401f04b54080105bffe1f"))], responses
+                             (16, bytes.fromhex("0401f04b54080105bffe3f"))], responses
         assert (16, 1, bytes.fromhex("030502")) in baud_packets
         assert [rate for rate, kind, data in baud_packets if kind == 0xd0 and data[6:-1] == BODY
                 ] == [313, 313, 16], baud_packets
@@ -1898,7 +1898,7 @@ def run(path, ram, fast=False, *, board, normal_reads=False, client_script=None,
                      line_sends, expected_rx_acks - received_rx_acks, list(wire_log))
     assert actual[:4] == [
         (6, bytes.fromhex(x))
-        for x in ("048f0100000300", "0400000000", "0401f04b54080005bffe1f")
+        for x in ("048f0100000300", "0400000000", "0401f04b54080005bffe3f")
     ] + [
         (
             6,
@@ -1923,7 +1923,7 @@ def run(path, ram, fast=False, *, board, normal_reads=False, client_script=None,
     capture, = (data[5:] for kind, data in actual if kind == 6 and data[:5] == bytes.fromhex("040af04b54"))
     assert all(struct.unpack("<12I", capture)[2:7])
     assert stage_counts == [(1, 0, 1, 0)], stage_counts
-    assert not reads and not read_events and actual[-1] == (6, bytes.fromhex("0305f04b54"))
+    assert not reads and not read_events and actual[-1] == (6, bytes.fromhex("031bf04b54 01") + b"abcdefgh")
     assert expected_flags == observed_flags, (clock, expected_flags - observed_flags, observed_flags - expected_flags)
     assert tuple(telemetry) == TELEMETRY
     assert base_echoes == set(range(len(PORTS)))
