@@ -68,7 +68,7 @@ the request body is empty. All integers are little endian.
 | --- | --- | --- |
 | 00000187 FirmwareRevision | Request, zero or two placeholder bytes | u16 numeric revision, 0 for this unnumbered custom image |
 | 0000018F ProtocolVersion | Request, zero or two placeholder bytes | u16 tHA protocol version, currently 3 |
-| 544BF001 BridgeCapabilities | Request | Three u8 values: version (8), mode (0 Normal, 1 Raw), field port count. Remaining bytes are one little-endian feature bitmap: bit 0 Raw, 1 ROM update, 2 Normal trace, 3 error reporting, 4 Normal identity read, 5 traffic counters, 7 Normal status read, 9 Normal announcements, 10 Normal bitmap block reads and guarded edits, 11 ordered Normal trace loss notices, 12 Normal subnet discovery, 13 trace-ordered native operation results, 14 link timing, 15 Normal stage commands, 16 Normal service frames, 17 Normal block cache, 18 Normal presence, 19 Normal operating status cache, 20 client presence, 21 coordinated update handoff. Bits 6 and 8 are retired. |
+| 544BF001 BridgeCapabilities | Request | Three u8 values: version (8), mode (0 Normal, 1 Raw), field port count. Remaining bytes are one little-endian feature bitmap: bit 0 Raw, 1 ROM update, 2 Normal trace, 3 error reporting, 4 Normal identity read, 5 traffic counters, 7 Normal status read, 9 Normal announcements, 10 Normal bitmap block reads and guarded edits, 11 ordered Normal trace loss notices, 12 Normal subnet discovery, 13 trace-ordered native operation results, 14 link timing, 15 Normal stage commands, 16 Normal service frames, 17 Normal block cache, 18 Normal presence, 19 Normal operating status cache, 20 client presence, 21 coordinated update handoff, 22 additive diagnostic subscriptions. Bits 6 and 8 are retired. |
 | 544BF002 SetBridgeMode | Update, mode u8, options u8 | Echo both bytes. `00 00`: Normal. `01 00`: 485 base Raw. `01 01`: Raw with 482 extension records. Busy while a bus operation, inventory walk or local ACK is outstanding. Every accepted selection clears the ACK mask, including reselecting extended Raw. |
 | 544BF003 PortDrops | Request, port u8 | Port u8, valid records dropped u32, invalid records dropped u32. |
 | 544BF004 FirmwareBuild | Request | The complete 52-byte [firmware identity](#firmware-identity), identical to flash. |
@@ -78,8 +78,8 @@ the request body is empty. All integers are little endian.
 | 544BF008 LedTest | Update | Empty. Starts the panel lamp sweep. |
 | 544BF009 LinkAckMask | Update, mask u8 in Raw mode | Echo mask (bit N for port N). Zero disables local ACK. |
 | 544BF00A CaptureCounters | Request | Two timer readings in microseconds (u32), five edge counts (u32), five last capture ticks (u32); both port arrays in physical port order. |
-| 544BF00B NormalTrace | Request, empty; Update, port mask u8 | Normal only. Request returns the mask and five cumulative u32 trace-drop counts in port order. Update replaces the mask and echoes it; zero stops tracing. |
-| 544BF00C ErrorReporting | Request, Update, Report | Both modes. Read/replace the source mask, read one error counter, or receive changed counters (below). Unsolicited reports are paused in base Raw. |
+| 544BF00B NormalTrace | Request, empty; Update, port mask u8 | Normal only. Request returns the mask and five cumulative u32 trace-drop counts in port order. Update echoes the request; zero stops tracing. See the shared subscription rules below. |
+| 544BF00C ErrorReporting | Request, Update, Report | Both modes. Read or update the source mask, read one error counter, or receive changed counters (below). Unsolicited reports are paused in base Raw. |
 | 544BF00D NormalIdentity | Request, port/subnet/node | Queues a read of identity block 00 in Normal mode. The native reply, not the gateway acknowledgement, identifies the device. |
 | 544BF00E TrafficCounts | Request | Read gateway-owned traffic totals or enumerate native paths, in either mode. See below. |
 | 544BF00F NormalBlockRead | Request, Report | Read a block on one physical port and receive each selected peer's native frame via the control channel. Normal only. |
@@ -553,6 +553,20 @@ collector at that wire record (ACK or no ACK), not when the sending
 coroutine gets CPU time. A single serial read may contain both records.
 This orders observations; the native bus does not tag a solicited reply.
 
+## Shared diagnostic subscriptions
+
+NormalTrace and ErrorReporting have one mask each per gateway. A one-byte
+Update replaces the mask unless bit 7 is set. With bit 7 set, the gateway
+atomically adds the nonempty selection to the current mask. For example,
+adding port 1 (`82`) while port 0 is active leaves both active (`03`).
+Both operations echo the exact request byte as an ordering boundary.
+Request returns the effective mask without bit 7. Unsupported selections
+are rejected without changing the mask, including port 4 on a 485.
+
+On a shared UART, add only the required sources, filter records locally,
+and leave the selection intact on disconnect. There is no per-host
+reference count. Replacing or clearing a mask is a gateway-wide operation.
+
 ## Normal-mode trace
 
 This is a tap on Normal traffic, not a third operating mode. The gateway
@@ -607,7 +621,7 @@ There is no subscription in ROM ISP. A disconnected host cannot clear its
 selection; a subsequent host can read or replace it without switching modes.
 
 - Request with no body: returns the one-byte source mask. Update with one
-  byte: replace and echo the mask. Bits 0..4 select physical ports; bit 5
+  byte: replace or add as described in [shared diagnostic subscriptions](#shared-diagnostic-subscriptions). Bits 0..4 select physical ports; bit 5
   selects the gateway itself. Zero stops reports; reserved bits are rejected.
 - Request with two bytes, source and reason: returns that counter, even
   when disabled. An invalid source/reason combination is rejected.

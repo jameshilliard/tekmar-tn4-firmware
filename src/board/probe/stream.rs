@@ -1017,13 +1017,17 @@ pub(crate) async fn run(resources: BootResources) -> ! {
                                         call.error(BridgeError::Busy)
                                     }
                                 }
-                                (
-                                    method::NORMAL_TRACE,
-                                    service::UPDATE,
-                                    [mask @ 0..=ALL_PORTS_MASK],
-                                ) => {
-                                    trace_mask = *mask;
-                                    call.ok(&[*mask])
+                                (method::NORMAL_TRACE, service::UPDATE, [mask]) => {
+                                    if let Some(next) = diagnostics::subscription_mask(
+                                        trace_mask,
+                                        *mask,
+                                        ALL_PORTS_MASK,
+                                    ) {
+                                        trace_mask = next;
+                                        call.ok(call.body)
+                                    } else {
+                                        call.error(BridgeError::InvalidRequest)
+                                    }
                                 }
                                 (method::NORMAL_TRACE, service::REQUEST, []) => {
                                     call.ok(&diagnostics::trace_drops(
@@ -1042,11 +1046,17 @@ pub(crate) async fn run(resources: BootResources) -> ! {
                                 (method::ERROR_REPORTING, service::REQUEST, []) => {
                                     call.ok(&[errors.mask()])
                                 }
-                                (method::ERROR_REPORTING, service::UPDATE, [mask])
-                                    if mask & !ALL_SOURCES == 0 =>
-                                {
-                                    errors.set_mask(*mask);
-                                    call.ok(&[*mask])
+                                (method::ERROR_REPORTING, service::UPDATE, [mask]) => {
+                                    if let Some(next) = diagnostics::subscription_mask(
+                                        errors.mask(),
+                                        *mask,
+                                        ALL_SOURCES,
+                                    ) {
+                                        errors.set_mask(next);
+                                        call.ok(call.body)
+                                    } else {
+                                        call.error(BridgeError::InvalidRequest)
+                                    }
                                 }
                                 (method::ERROR_REPORTING, service::REQUEST, [source, code]) => {
                                     match errors.read(*source, *code) {

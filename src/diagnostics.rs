@@ -12,6 +12,20 @@ pub const CAPTURE_BYTES: usize =
     (2 + WIRE_PORTS) * size_of::<u32>() + WIRE_PORTS * size_of::<u32>();
 pub const PANEL_BYTES: usize = 5 * size_of::<u32>() + 2 * size_of::<u32>();
 
+const ADD_SUBSCRIPTION: u8 = 1 << 7;
+
+/// Apply one UART request without a read/modify/write race between hosts.
+pub fn subscription_mask(current: u8, requested: u8, supported: u8) -> Option<u8> {
+    let mask = requested & !ADD_SUBSCRIPTION;
+    if mask & !supported != 0 || requested == ADD_SUBSCRIPTION {
+        None
+    } else if requested & ADD_SUBSCRIPTION != 0 {
+        Some(current | mask)
+    } else {
+        Some(mask)
+    }
+}
+
 fn pack<const N: usize>(parts: &[&[u8]]) -> [u8; N] {
     let mut bytes = [0; N];
     for (dest, src) in bytes
@@ -61,6 +75,22 @@ pub fn capture(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn independent_subscriptions_are_additive_until_explicit_replacement() {
+        for supported in [crate::tn4::ALL_PORTS_MASK, errors::ALL_SOURCES] {
+            assert_eq!(subscription_mask(2, 0x81, supported), Some(3));
+            assert_eq!(subscription_mask(3, 0x82, supported), Some(3));
+            assert_eq!(subscription_mask(3, 0x80, supported), None);
+            assert_eq!(subscription_mask(3, 0xc0, supported), None);
+            assert_eq!(subscription_mask(3, 1, supported), Some(1));
+            assert_eq!(subscription_mask(3, 0, supported), Some(0));
+        }
+        assert_eq!(subscription_mask(1, 0xa0, errors::ALL_SOURCES), Some(0x21));
+        assert_eq!(subscription_mask(1, 0xa0, crate::tn4::ALL_PORTS_MASK), None);
+        #[cfg(feature = "485")]
+        assert_eq!(subscription_mask(1, 0x90, errors::ALL_SOURCES), None);
+    }
 
     #[test]
     fn wire_counts_preserve_high_words_and_hardware_register_boundaries() {

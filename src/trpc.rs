@@ -45,6 +45,7 @@ const FEATURE_PRESENCE: u32 = 1 << 18;
 const FEATURE_STATUS_CACHE: u32 = 1 << 19;
 const FEATURE_CLIENT_PRESENCE: u32 = 1 << 20;
 const FEATURE_UPDATE_SESSION: u32 = 1 << 21;
+const FEATURE_ADDITIVE_SUBSCRIPTIONS: u32 = 1 << 22;
 const UPDATE_ACQUIRE: u8 = 1;
 const UPDATE_COMPLETE: u8 = 2;
 const UPDATE_BUSY: u8 = 3;
@@ -250,7 +251,8 @@ impl<'a> Call<'a> {
                         | FEATURE_PRESENCE
                         | FEATURE_STATUS_CACHE
                         | FEATURE_CLIENT_PRESENCE
-                        | FEATURE_UPDATE_SESSION)
+                        | FEATURE_UPDATE_SESSION
+                        | FEATURE_ADDITIVE_SUBSCRIPTIONS)
                         .to_le_bytes()[2],
                 ],
             ),
