@@ -25,6 +25,8 @@ async def line(port):
 
 async def send(port, message):
     await port.write(message + b"\r\n")
+    if await line(port) != message:
+        raise RuntimeError("ISP echo mismatch; stopping transfer")
 
 
 async def expect(port, expected):
@@ -36,10 +38,9 @@ async def expect(port, expected):
 async def synchronize(port):
     await port.write(b"?")
     await expect(port, b"Synchronized")
-    for command, reply in [(b"Synchronized", b"OK"), (b"12000", b"OK"), (b"A 0", b"0")]:
+    for command in (b"Synchronized", b"12000"):
         await send(port, command)
-        await expect(port, command)
-        await expect(port, reply)
+        await expect(port, b"OK")
     await check_part(port)
 
 
@@ -118,7 +119,7 @@ async def main():
     parser.add_argument("port")
     parser.add_argument("vendor_bin", type=Path)
     parser.add_argument("new_directory", type=Path)
-    parser.add_argument("--synced", action="store_true", help="reuse an idle, echo-off ISP session")
+    parser.add_argument("--synced", action="store_true", help="reuse an idle, echo-on ISP session")
     args = parser.parse_args()
     vendor = args.vendor_bin.read_bytes()
     dest = args.new_directory

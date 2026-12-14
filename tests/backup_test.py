@@ -28,6 +28,8 @@ class Transcript:
 
     async def write(self, data):
         self.sent.append(data)
+        if data.endswith(b"\r\n"):
+            self.lines.appendleft(data[:-2])
 
     async def readline(self):
         return self.lines.popleft() + b"\r\n"
@@ -95,6 +97,13 @@ class BackupTest(unittest.IsolatedAsyncioTestCase):
         with self.assertRaises(RuntimeError):
             await backup.read_flash(port)
         self.assertEqual(port.sent, [b"R 0 4096\r\n"])
+
+    async def test_missing_echo_stops_at_command(self):
+        port = Transcript([b"0"])
+        with patch.object(port, "readline", return_value=b"0\r\n"):
+            with self.assertRaisesRegex(RuntimeError, "echo mismatch"):
+                await backup.check_part(port)
+        self.assertEqual(port.sent, [b"J\r\n"])
 
     def test_restore_preserves_tail_and_rejects_mismatch(self):
         vendor = bytes(64) + b"v" * 448
