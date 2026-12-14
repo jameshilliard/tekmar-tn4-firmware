@@ -54,3 +54,4 @@ pub const NORMAL_SERVICE_FRAME: u32 = 0x544b_f016;
 pub const NORMAL_BLOCK_CACHE: u32 = 0x544b_f017;
 pub const NORMAL_PRESENCE: u32 = 0x544b_f018;
 pub const NORMAL_STATUS_CACHE: u32 = 0x544b_f019;
+pub const CLIENT_PRESENCE: u32 = 0x544b_f01a;

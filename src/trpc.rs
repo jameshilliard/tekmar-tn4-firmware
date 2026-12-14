@@ -43,6 +43,11 @@ const FEATURE_NORMAL_SERVICE_FRAME: u32 = 1 << 16;
 const FEATURE_BLOCK_CACHE: u32 = 1 << 17;
 const FEATURE_PRESENCE: u32 = 1 << 18;
 const FEATURE_STATUS_CACHE: u32 = 1 << 19;
+const FEATURE_CLIENT_PRESENCE: u32 = 1 << 20;
+const CLIENT_JOIN: u8 = 1;
+const CLIENT_PRESENT: u8 = 2;
+const CLIENT_LEAVE: u8 = 3;
+const MAX_CLIENT_VERSION: usize = 22;
 const HEADER_BYTES: usize = 1 + size_of::<u32>();
 const IMAGE_MAGIC: &[u8; 8] = b"TEKMARFW";
 const GIT_REVISION_BYTES: usize = 40;
@@ -224,13 +229,20 @@ impl<'a> Call<'a> {
                     (FEATURE_NORMAL_SERVICE_FRAME
                         | FEATURE_BLOCK_CACHE
                         | FEATURE_PRESENCE
-                        | FEATURE_STATUS_CACHE)
+                        | FEATURE_STATUS_CACHE
+                        | FEATURE_CLIENT_PRESENCE)
                         .to_le_bytes()[2],
                 ],
             ),
             (REQUEST, FIRMWARE_BUILD) if self.body.is_empty() => {
                 self.response(self.method, &FIRMWARE_INFO)
             }
+            (_, CLIENT_PRESENCE) if raw => self.error(BridgeError::WrongMode),
+            (UPDATE, CLIENT_PRESENCE) if valid_client_presence(self.body) => {
+                // Every listener sees the same report, including the sender.
+                Reply::report(CLIENT_PRESENCE, self.body)
+            }
+            (_, CLIENT_PRESENCE) => self.error(BridgeError::InvalidRequest),
             (UPDATE, ENTER_FIRMWARE_UPDATE) if self.body.is_empty() => {
                 if busy {
                     self.error(BridgeError::Busy)
@@ -249,9 +261,56 @@ impl<'a> Call<'a> {
     }
 }
 
+fn valid_client_presence(body: &[u8]) -> bool {
+    let [CLIENT_JOIN | CLIENT_PRESENT | CLIENT_LEAVE, role, tail @ ..] = body else {
+        return false;
+    };
+    let Some((id, version)) = tail.split_first_chunk::<8>() else {
+        return false;
+    };
+    *role != 0
+        && u64::from_le_bytes(*id) != 0
+        && (1..=MAX_CLIENT_VERSION).contains(&version.len())
+        && version.iter().all(u8::is_ascii_graphic)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn client_presence_is_one_normal_report_without_mode_or_bus_changes() {
+        let relay = |service, body: &[u8], raw| {
+            Call {
+                service,
+                method: CLIENT_PRESENCE,
+                body,
+            }
+            .management(raw, true)
+            .unwrap()
+        };
+        let mut body = *b"\x01\x02abcdefgh1.0";
+        for kind in [1, 2, 3] {
+            body[0] = kind;
+            let report = relay(UPDATE, &body, false);
+            assert_eq!(&report.payload()[..5], &[2, 0x1a, 0xf0, 0x4b, 0x54]);
+            assert_eq!(&report.payload()[5..], &body);
+            assert_eq!(report.after_drain, AfterDrain::Continue);
+        }
+        let error = |reason| [3, 6, 0xf0, 0x4b, 0x54, 0x1a, 0xf0, 0x4b, 0x54, reason];
+        assert_eq!(relay(UPDATE, &body, true).payload(), error(3));
+        assert_eq!(relay(REQUEST, &body, false).payload()[5..], error(2)[5..]);
+        for invalid in [
+            &body[..10],
+            b"\x04\x01abcdefgh1",
+            b"\x01\x00abcdefgh1",
+            b"\x01\x01abcdefgh\n",
+            b"\x01\x01\0\0\0\0\0\0\0\x001",
+            &[1; 33],
+        ] {
+            assert_eq!(relay(UPDATE, invalid, false).payload(), error(2));
+        }
+    }
 
     #[test]
     fn oversized_body_is_not_returned_as_a_truncated_success() {

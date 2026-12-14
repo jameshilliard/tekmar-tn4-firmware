@@ -68,7 +68,7 @@ the request body is empty. All integers are little endian.
 | --- | --- | --- |
 | 00000187 FirmwareRevision | Request, zero or two placeholder bytes | u16 numeric revision, 0 for this unnumbered custom image |
 | 0000018F ProtocolVersion | Request, zero or two placeholder bytes | u16 tHA protocol version, currently 3 |
-| 544BF001 BridgeCapabilities | Request | Three u8 values: version (8), mode (0 Normal, 1 Raw), field port count. Remaining bytes are one little-endian feature bitmap: bit 0 Raw, 1 ROM update, 2 Normal trace, 3 error reporting, 4 Normal identity read, 5 traffic counters, 7 Normal status read, 9 Normal announcements, 10 Normal bitmap block reads and guarded edits, 11 ordered Normal trace loss notices, 12 Normal subnet discovery, 13 trace-ordered native operation results, 14 link timing, 15 Normal stage commands, 16 Normal service frames, 17 Normal block cache, 18 Normal presence, 19 Normal operating status cache. Bits 6 and 8 are retired. |
+| 544BF001 BridgeCapabilities | Request | Three u8 values: version (8), mode (0 Normal, 1 Raw), field port count. Remaining bytes are one little-endian feature bitmap: bit 0 Raw, 1 ROM update, 2 Normal trace, 3 error reporting, 4 Normal identity read, 5 traffic counters, 7 Normal status read, 9 Normal announcements, 10 Normal bitmap block reads and guarded edits, 11 ordered Normal trace loss notices, 12 Normal subnet discovery, 13 trace-ordered native operation results, 14 link timing, 15 Normal stage commands, 16 Normal service frames, 17 Normal block cache, 18 Normal presence, 19 Normal operating status cache, 20 client presence. Bits 6 and 8 are retired. |
 | 544BF002 SetBridgeMode | Update, mode u8, options u8 | Echo both bytes. `00 00`: Normal. `01 00`: 485 base Raw. `01 01`: Raw with 482 extension records. Busy while a bus operation, inventory walk or local ACK is outstanding. Every accepted selection clears the ACK mask, including reselecting extended Raw. |
 | 544BF003 PortDrops | Request, port u8 | Port u8, valid records dropped u32, invalid records dropped u32. |
 | 544BF004 FirmwareBuild | Request | The complete 52-byte [firmware identity](#firmware-identity), identical to flash. |
@@ -93,6 +93,29 @@ the request body is empty. All integers are little endian.
 | 544BF017 NormalBlockCache | Request, Update, Report | [Read cached blocks, subscribe to changes and inspect read-discovered differences](block-cache.md). No field-bus operation. |
 | 544BF018 NormalPresence | Request, Update, Report | [Read last-heard addresses, confirmed routes, and cache pressure](presence.md). No field-bus operation. |
 | 544BF019 NormalStatusCache | Request, Update, Report | [Last observed operating status, change stream and background reads](status-cache.md). Reading the directory does not transmit on the bus. |
+| 544BF01A ClientPresence | Update, Report | Normal only. Relay a host announcement to all listeners, including the sender. No tN4 operation. |
+
+### Shared UART clients
+
+Feature bit 20 is for applications sharing the gateway, not devices on
+the field buses. An Update produces one Report with the same body, **not**
+an additional response. The gateway keeps no roster. Clients send:
+
+* Kind u8: 1 Join, 2 Present, 3 Leave.
+* Application u8: 1 Python library, 2 tekmarshark, 3 CLI. Zero is reserved.
+  Retain unknown nonzero roles.
+* A nonzero random u64 LE generated on opening this Normal session. This
+  distinguishes simultaneous instances, not machines or authenticated users.
+* Client library version, 1..22 ASCII bytes in the range 0x21..0x7E.
+  Do not include hostnames, addresses or credentials.
+
+Announce Join after subscribing. Existing clients answer another session's
+Join with Present; concurrent joins can share a reply. Never answer your
+own report, Present or Leave. Send Present every 30 seconds to repair missed
+reports and expire clients after 90 seconds without an announcement. Leave
+is best effort. Only participating clients are visible. Presence grants no
+exclusive access, does not identify ordinary requests, and stops in Raw or
+ROM ISP. Use a single programmer for updates.
 
 ### Firmware identity
 
@@ -132,7 +155,7 @@ Byte-exact frames (spaces separate fields, not transmitted bytes):
 ProtocolVersion request:   CA 07 06 01 8F010000 0000 9E 35
 ProtocolVersion response:  CA 07 06 04 8F010000 0300 A4 35
 BridgeCapabilities:        CA 05 06 01 01F04B54 9C 35
-Normal capabilities:       CA 0B 06 04 01F04B54 060005BFFE01 6E 35
+Normal capabilities:       CA 0B 06 04 01F04B54 080005BFFE1F 8E 35
 EnterFirmwareUpdate:       CA 05 06 00 05F04B54 9F 35
 Drained before handoff:    CA 05 06 03 05F04B54 A2 35
 ```
