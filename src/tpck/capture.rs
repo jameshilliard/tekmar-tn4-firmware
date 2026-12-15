@@ -18,6 +18,13 @@ pub mod invalid {
     pub const CRC: u8 = 2;
     pub const CRC_DELIMITER: u8 = 3;
     pub const BAD_END: u8 = 4;
+    const TRAILER: u8 = 0x40;
+    const ACK_SAMPLED: u8 = 1 << 3;
+
+    /// Position zero is the ACK delimiter; positions 1..7 are the EOF bits.
+    pub const fn trailer(ack: bool, position: u8) -> u8 {
+        TRAILER | if ack { ACK_SAMPLED } else { 0 } | position
+    }
 }
 
 /// Consecutive unqueued observations, retired only when their marker can be enqueued.

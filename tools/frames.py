@@ -5,6 +5,9 @@ from pathlib import Path
 
 SOF, EOF, ESC = 0xCA, 0x35, 0x2F
 LOCAL_ECHO = 1 << 2
+TRAILER_FAILURE = 0x40
+TRAILER_ACK = 1 << 3
+TRAILER_POSITION = 7
 
 
 def encode(kind, payload, *, literal_header=False):
@@ -102,8 +105,14 @@ def describe(data):
             count % 8 and data[-1] & ((1 << (8 - count % 8)) - 1)
         ):
             raise ValueError("invalid captured bit count or padding")
+        reason = data[6]
+        trailer = ""
+        if reason & 0xF0 == TRAILER_FAILURE:
+            index = reason & TRAILER_POSITION
+            position = f"eof_{index}" if index else "ack_delimiter"
+            trailer = f"trailer={position} ack_sampled={int(bool(reason & TRAILER_ACK))} "
         return (
-            f"port={port} end_ms={int.from_bytes(data[2:6], 'little')} invalid={data[6]} "
+            f"port={port} end_ms={int.from_bytes(data[2:6], 'little')} invalid={reason} {trailer}"
             f"bit_count={count} bits={data[9:].hex()}"
         )
     if kind == 2 and (data[2:] == b"\x00" or (len(data) == 4 and data[2] in (1, 2))):

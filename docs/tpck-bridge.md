@@ -533,7 +533,7 @@ These additional records are gateway-to-host only:
 | --- | --- | --- |
 | 02 | TxResult | Status 0: sent and link-acknowledged, no extra byte. Status 1: rejected before send, one reason byte (1 invalid body or nonzero timestamp, 2 pin unavailable, 4 local ACK active). Status 2: attempted, one reason byte (1 no ACK, 2 arbitration lost, 3 echo mismatch, 4 bad end, 5 missed timing). |
 | 03 | PortError | Reason u8: 1 send in progress on this port, 2 invalid port. This is not the terminal result of an outstanding send. |
-| 04 | RxInvalid | Gateway uptime in ms u32, reason u8 (1 stuffing, 2 CRC, 3 CRC delimiter, 4 bad end), bit count u16, captured destuffed bits starting with SOF, MSB first, zero pad in last byte. Not a device update. |
+| 04 | RxInvalid | Gateway uptime in ms u32, reason u8 (1 stuffing, 2 CRC, 3 CRC delimiter, 4 bad end without a position, 0x40..0x4F trailer fault), bit count u16, captured destuffed bits starting with SOF, MSB first, zero pad in last byte. Not a device update. |
 | 05 Gap | Affected port mask u8 and total dropped records u32 little endian, as in Normal trace. Emitted only with extensions. |
 
 Raw loss notices follow retained captures and precede later captures, transmit results and the mode-exit acknowledgement. A full UART queue drops incoming observations, never an older retained frame. The port counters distinguish valid from invalid drops. An early-start frame is useful diagnostic evidence, not a device-state or readback confirmation.
@@ -587,6 +587,14 @@ Event 05 has no timestamp.
 | 01 Tx | Intended native body, origin u8, outcome u8 | One gateway attempt at completion, including an arbitration loss before a retry. Origins: 0 setting transaction, 1 broadcast, 2 line discovery, 3 explicit read or block acquisition/repair, 4 explicit stage command, 5 explicit service frame, 6 stock 485 host, 7 autonomous status/block verification sweep, 255 origin unavailable. Outcome 0 link ACK, 1 no ACK, 2 arbitration lost, 3 echo mismatch, 4 bad end, 5 missed timing. A failed attempt need not have put the complete body on the bus. |
 | 04 RxInvalid | reason u8, bit count u16, captured bits | Same reason and bit packing as Raw RxInvalid. Not a valid peer update. |
 | 05 Gap | affected port mask u8, dropped record count u32 little endian | One or more earlier trace records were dropped. The count is a total across the indicated ports; directions and individual counts are unknown. |
+
+For RxInvalid in either mode, reasons `40..4F` hex identify an unexpected
+dominant sample after a valid CRC and CRC delimiter. Bit 3 records the
+sampled ACK slot (one means dominant, possibly driven by this gateway).
+Bits 2:0 give the first failing position: 0 for the ACK delimiter, 1..7
+for the corresponding EOF bit. The captured bits still end at the CRC.
+These faults increment the same bad-end counter. Neither the ACK sample
+nor the captured header establishes a valid peer message.
 
 Trace records preserve observation order with respect to each other.
 Host replies and reports may overtake unstarted trace records; use the

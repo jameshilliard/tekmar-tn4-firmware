@@ -381,8 +381,9 @@ impl Receiver {
                 self.ack = high;
                 State::End(ACK_DELIMITER_AND_EOF)
             }
-            State::End(_) if high => {
-                self.failure = Some((invalid::BAD_END, next_bit));
+            State::End(remaining) if high => {
+                let position = ACK_DELIMITER_AND_EOF.saturating_sub(remaining);
+                self.failure = Some((invalid::trailer(self.ack, position), next_bit));
                 self.state = State::Seek(0);
                 return Some(Trailer::BadEnd { ack: self.ack });
             }
@@ -608,8 +609,8 @@ mod tests {
             (1, b"111111".to_vec()),
             (2, [BITS[..BITS.len() - 1].to_vec(), b"0".to_vec()].concat()),
             (3, [BITS, b"1"].concat()),
-            (4, [BITS, b"001"].concat()),
-            (4, [BITS, b"010001"].concat()),
+            (0x40, [BITS, b"001"].concat()),
+            (0x4b, [BITS, b"010001"].concat()),
         ] {
             let mut rx = Receiver {
                 state: State::Idle,
@@ -628,6 +629,31 @@ mod tests {
             assert_eq!(response.poll(expected + BIT_US / 4, None), None);
             assert_eq!(response.poll(expected + BIT_US, None), None);
             assert!(!response.busy());
+        }
+    }
+
+    #[test]
+    fn identifies_first_dominant_trailer_bit_without_altering_crc_evidence() {
+        for ack in [false, true] {
+            for index in 0..8 {
+                let mut rx = Receiver {
+                    state: State::Idle,
+                    ..Receiver::default()
+                };
+                for &bit in BITS {
+                    assert!(rx.bit(bit == b'1').is_none());
+                }
+                rx.bit(false);
+                rx.bit(ack);
+                for _ in 0..index {
+                    assert!(rx.bit(false).is_none());
+                }
+                assert_eq!(rx.bit(true), Some(Trailer::BadEnd { ack }));
+                let bad = rx.take_failure().unwrap();
+                assert_eq!(bad.reason, (if ack { 0x48 } else { 0x40 }) + index);
+                assert_eq!(bad.bits, 56);
+                assert_eq!(bad.bytes, &[0x89, 0x18, 0, 0, 0xd2, 0x8e, 0x2f]);
+            }
         }
     }
 

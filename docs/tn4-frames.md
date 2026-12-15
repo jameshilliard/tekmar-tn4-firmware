@@ -67,6 +67,17 @@ Lengths describe known fields, not a reason to discard extensions.
 | `0x3df` | NetworkInitRequest | Empty discovery announcement. [No matched status reply](#discovery-and-delayed-status). |
 | `0x3f7` | MasterQuery | Empty request for `3FF` presence/topology, not `3CF` measurements. |
 
+### Output and demand codes
+
+The 486 assigns two-bit outputs on 36F, 377 and fan outputs on 25F
+as 0 off, 1 on, 2 disabled, 3 unavailable. A 532 with only stage 1
+reported output 2 disabled; on a 553 with two stages, output 2 off/on
+matched 0/100 in the second heat slot. The optimum field is 0 none,
+1 stop, 2 start. These are operating states, not setup controls.
+On 367 the override is 0 none, 1 off, 2 on, 3 purge and priority is
+0 none, 1 low, 2 high, 3 maximum. Slab status 26F has 0 off, 1 minimum,
+2 maximum and 3 overheated.
+
 ### Block reports
 
 Thermostat mode is the supported first byte of block `0003`, not a
@@ -507,17 +518,30 @@ unless its encoding is known.
 | Hex key | Value |
 | --- | --- |
 | 01..18 | Command status; retain the individual key |
-| 19, 1a | Water detection, heat sequence. For 19 the 483 names 1 absent, 2 dry, 3 wet, 4 open, 5 short and 6 overheated. Preserve the raw word for other states; an electrical fault is not a dry sensor. |
-| 1b | Operating substate in low byte, state in high byte (1 off, 2 idle, 3 storm, 4 melting) |
-| 1c, 1d, 1e, 1f | Warm-weather shutdown, cold-weather cutoff, zone type, electric off-time (15-second ticks) |
-| 20, 21 | Zone ID, sensor flags |
+| 19 | Water detection: 0 unavailable, 1 absent, 2 dry, 3 wet, 4 open, 5 short, 6 overheated. A fault is not a dry sensor. |
+| 1a | Heat sequence: 0 unavailable, 1 off, 2 calling, 3 preheating, 4 running, 5 shed. |
+| 1b | State in high byte (0 unavailable, 1 off, 2 idle, 3 storm, 4 melting); substate in low byte (0 unavailable, 1 warming, 2 running, 3 additional time). Interpret the substate in context: 0102 hex has been observed while off. |
+| 1c, 1d | Warm-weather shutdown and cold-weather cutoff, respectively. See switches below. |
+| 1e, 1f | Zone type (0 unavailable, 1 independent, 2 hydronic, 3 electric); electric off-time (15-second ticks). Zone type is not block D0. |
+| 20, 21 | Zone ID; sensor flags (see below). |
 | 22, 23, 24 | Slab temperature, slab setpoint, edge temperature (H) |
 | 25, 26 | Melt and storm group IDs |
-| 27, 28, 29 | Boiler, mixing and PWM outputs, raw |
-| 2a, 2b | System pump and alert-relay contacts. For 2a the 483 recognizes 0 off, 1 on. Do not infer pump state from output level or group demand. |
+| 27, 28, 29 | Boiler and mixing outputs (raw); PWM switch, not a percentage. |
+| 2a, 2b | System pump and alert-relay contacts. Do not infer pump state from output level or group demand. |
 | 2c, 2d, 2e | Return, supply and supply target temperatures (H); the 483 maps these keys to its degH temperature model. |
 | 2f, 30 | Keep-alive, melting time (minutes) |
 | Others | Preserve key and raw u16 |
+
+The 486 defines the switches in keys 1c, 1d, 29, 2a and 2b as
+`0000` unavailable, `0001` on, `FFFF` off. The 483 instead labels zero
+off for 2a. Treat zero as indeterminate for the pump; preserve the raw
+word. A 654 reported `FFFF` for both contacts with heat off.
+
+For key 21, the 486 assigns bits 0..3 to select, overheated, not heating
+and sensor drift. Bits 4/5, 6/7 and 8/9 are open/short pairs for the
+center, edge and water sensor respectively. Bits 15:10 remain unknown.
+Bit 3 was observed together with fault C6. This is a device status, not
+an invalid frame or a substitute for the separate 3D7 fault stream.
 
 ### Network faults
 
@@ -692,7 +716,7 @@ always a little-endian u16):
 | 0, 255 | Unused, disabled. Neither means an active output of zero. |
 | 1, 7 | Relay, demand: 0 off/inactive, 1 on/active. Keep other words raw. |
 | 2, 3, 4 | 0-10 V output, 0-10 V input, 4-20 mA output. The raw-to-engineering scale is not established by the wire layout. |
-| 5, 10 | Sensor(H), Sensor(F). The I/O model does not establish a usable temperature conversion for these samples. |
+| 5, 10 | The 486 labels type 5 DegH: use the H temperature conversion and unavailable codes. Type 10 is labeled DegF; keep its word raw until the numeric conversion is confirmed. |
 | 6, 9, 11 | Humidity, variable-speed pump, PWM cycle. Values 0..100 can be displayed as percent; preserve other words without assigning a percentage. |
 | 8, other | Integer, or unknown type: preserve the type ID and value. |
 
@@ -717,8 +741,10 @@ On a 553 J1336 with external input 2 configured as outdoor, `s2` was
 type 5. Its `1F3` value matched the current word of block `18` read both
 before and after the channel query. A separate `327` got no `32F` in
 ten seconds, although the thermostat advertised outdoor temperature
-periodically. Use the reported sensor assignment and block to interpret
-the sample. This does not establish a scale for every type 5 channel.
+periodically. Subsequent changing type 5 readings tracked the H words
+of both block 18 and 32F within two counts (0.2 F) for samples no more
+than three minutes apart. These are separate samples. Use the assignment,
+not the type alone, to identify the sensor's physical role.
 
 **Humidity selectors.** Both 553 J1222 and J1336 answered `322` with
 the short selector (subnet and little-endian u32 with bit `24 - n`
@@ -767,7 +793,7 @@ supports them. Fields are listed in transmitted order.
 | `0x377` | AirGroupMasterStatus | Group and inhibit flags, cycle length/start, heat and cool status/targets/readings, output states, remote reading. Not interchangeable with a member report. |
 | `0x37f` | WaterCycleStart | Cycle length [6:0], hold override [7]. These are plant fields, not a serial response deadline; see [Normal-mode read scheduling](normal-mode.md#bus-compatibility). |
 | `0x387` | NetworkTestTime | Additional time u16. |
-| `0x38f` | NetworkTestMode | Test mode byte and expected duration u16. |
+| `0x38f` | NetworkTestMode | Test mode byte (0 normal, 1 field, 2 exercising, 3 max heat, 4 flushing, 5 full-on) and expected duration u16. |
 | `0x397` | EndPurge | Target subnet, output level [6:0] and stage [7], target node bitmap. |
 | `0x39f` | StartPurge | Same target layout as EndPurge. |
 | `0x3a7` | StartOverrideOn | Same target layout as EndPurge. |

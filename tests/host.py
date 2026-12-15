@@ -27,6 +27,9 @@ class HelperTest(unittest.TestCase):
         self.assertIn("body=7d7123420582", row)
         [invalid] = replay([encode(1, bytes.fromhex("040200000000020900ab80"))])
         self.assertIn("bit_count=9 bits=ab80", invalid)
+        for reason, detail in (("40", "ack_delimiter ack_sampled=0"), ("4f", "eof_7 ack_sampled=1")):
+            [line] = replay([encode(1, bytes.fromhex(f"040200000000{reason}380089180000d28e2f"))])
+            self.assertIn(f"trailer={detail} bit_count=56 bits=89180000d28e2f", line)
         for packet in (message[:-1], message[:-2] + bytes([message[-2] ^ 1, message[-1]]),
                        encode(1, bytes.fromhex("040200000000020900ab81")),
                        encode(1, bytes.fromhex("0003190000007d71234205")),
