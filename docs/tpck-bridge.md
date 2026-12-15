@@ -68,7 +68,7 @@ the request body is empty. All integers are little endian.
 | --- | --- | --- |
 | 00000187 FirmwareRevision | Request, zero or two placeholder bytes | u16 numeric revision, 0 for this unnumbered custom image |
 | 0000018F ProtocolVersion | Request, zero or two placeholder bytes | u16 tHA protocol version, currently 3 |
-| 544BF001 BridgeCapabilities | Request | Three u8 values: version (8), mode (0 Normal, 1 Raw), field port count. Remaining bytes are one little-endian feature bitmap: bit 0 Raw, 1 ROM update, 2 Normal trace, 3 error reporting, 4 Normal identity read, 5 traffic counters, 7 Normal status read, 9 Normal announcements, 10 Normal bitmap block reads and guarded edits, 11 ordered Normal trace loss notices, 12 Normal subnet discovery, 13 trace-ordered native operation results, 14 link timing, 15 Normal stage commands, 16 Normal service frames, 17 Normal block cache, 18 Normal presence, 19 Normal operating status cache, 20 client presence, 21 coordinated update handoff, 22 additive diagnostic subscriptions, 23 Normal stream state. Bits 6 and 8 are retired. |
+| 544BF001 BridgeCapabilities | Request | Three u8 values: version (8), mode (0 Normal, 1 Raw), field port count. Remaining bytes are one little-endian feature bitmap: bit 0 Raw, 1 ROM update, 2 Normal trace, 3 error reporting, 4 Normal identity read, 5 traffic counters, 7 Normal status read, 9 Normal announcements, 10 Normal bitmap block reads and guarded edits, 11 ordered Normal trace loss notices, 12 Normal subnet discovery, 13 trace-ordered native operation results, 14 link timing, 15 Normal stage commands, 16 Normal service frames, 17 Normal block cache, 18 Normal presence, 19 Normal operating status cache, 20 client presence, 21 coordinated update handoff, 22 additive diagnostic subscriptions, 23 Normal stream state, 24 Normal operation occupancy. Bits 6 and 8 are retired. |
 | 544BF002 SetBridgeMode | Update, mode u8, options u8 | Echo both bytes. `00 00`: Normal. `01 00`: 485 base Raw. `01 01`: Raw with 482 extension records. Busy while a bus operation, inventory walk or local ACK is outstanding. Every accepted selection clears the ACK mask, including reselecting extended Raw. |
 | 544BF003 PortDrops | Request, port u8 | Port u8, valid records dropped u32, invalid records dropped u32. |
 | 544BF004 FirmwareBuild | Request | The complete 52-byte [firmware identity](#firmware-identity), identical to flash. |
@@ -96,6 +96,7 @@ the request body is empty. All integers are little endian.
 | 544BF01A ClientPresence | Update, Report | Normal only. Relay a host announcement to all listeners, including the sender. No tN4 operation. |
 | 544BF01B UpdateSession | Update | Phase u8, nonzero updater ID u64 LE. The response carries both fields. See below. |
 | 544BF01C NormalSubscriptions | Request, empty | Normal only. Atomic snapshot of enabled streams (3 bytes). No field-bus operation. |
+| 544BF01D NormalOperations | Request, empty | Normal only. One byte: bit n is set while a host operation occupies port n. Unused bits are zero. |
 
 ### Shared UART clients
 
@@ -643,6 +644,15 @@ not wait. A host can consume trace
 through completion before reconciling a read with moves, writes and gaps.
 This is a UART ordering guarantee, not a promise that a peer will answer
 or that a future report belongs to the operation.
+
+NormalOperations (feature bit 24) reads the same slots used for admission.
+A bit stays set from acceptance until the terminal report is queued. An
+idle reply cannot overtake that terminal. Background discovery, ordinary
+gateway traffic and the separate NormalIdentity queue do not own these
+slots. After a missing terminal, an idle sample lets an observer resume
+other work. It never proves success, reserves the port, or authorizes
+repeating a write. The query itself sends nothing on tN4.
+
 Normal trace has ten slots shared by the five ports, separate from control
 and Raw send-result capacity. An empty queue can absorb two records on
 every port without any UART progress. A full queue drops new trace records,

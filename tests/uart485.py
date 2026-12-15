@@ -149,6 +149,7 @@ def run(path, ram, fast):
         elif stage == "identify" and reply(0x1002, b"\1"):
             call(EXT + 1)
             call(EXT + 4)
+            call(EXT + 0x1d)
             call(0x1000, bytes([0]))
             call(EXT + 11, b"\x01", True)
             call(EXT + 11, b"\x8e", True)
@@ -156,6 +157,7 @@ def run(path, ram, fast):
             next_stage("capabilities")
         elif stage == "capabilities" and reply(EXT + 11, b"\x0f" + bytes(20)):
             assert reply(EXT + 11, b"\x8e", True)
+            assert reply(EXT + 0x1d, b"\x00")
             assert any(
                 k == 6 and v.startswith(rpc(4, EXT + 1, b"\10\0\4")) for k, v in packets
             )

@@ -159,7 +159,8 @@ pub(crate) async fn run(resources: BootResources) -> ! {
     } = resources;
     let mut sending = sending.each_mut().map(Line::new);
     let mut panel = Panel::init();
-    let mut read_mask = 0u8;
+    // An admitted host operation owns its bit through the terminal UART fence.
+    let mut operation_mask = 0u8;
     let mut uart = super::super::UartRx::default();
     let mut stuck = [false; PORT_COUNT];
     cache
@@ -195,9 +196,9 @@ pub(crate) async fn run(resources: BootResources) -> ! {
             last_service = Some(seconds);
             cache.store.inventory.tick(seconds);
         }
-        if read_mask != 0 {
+        if operation_mask != 0 {
             for (port, read) in reads.iter_mut().enumerate() {
-                if read_mask & (1 << port) != 0
+                if operation_mask & (1 << port) != 0
                     && !(matches!(owner[port], NormalTx::HostOperation) && sending[port].started())
                 {
                     read.expire(time.millis);
@@ -291,7 +292,7 @@ pub(crate) async fn run(resources: BootResources) -> ! {
                 if frame.flags & capture::EARLY_START == 0 {
                     let moved = cache.observe_inventory(p, body, seconds);
                     cache.observe(p, body, time.millis, false);
-                    if read_mask & (1 << p) != 0
+                    if operation_mask & (1 << p) != 0
                         && !reads[p].observe(p as u8, body, time.millis, |part| {
                             if !out.can_receive() {
                                 return false;
@@ -339,7 +340,7 @@ pub(crate) async fn run(resources: BootResources) -> ! {
             if !raw && !reboot {
                 let foreground =
                     cache.store.inventory.has_command(p) || cache.store.inventory.has_broadcast(p);
-                let read_active = read_mask & (1 << p) != 0;
+                let read_active = operation_mask & (1 << p) != 0;
                 #[cfg(feature = "485")]
                 let stock_pending = stock_queue.pending(p);
                 #[cfg(not(feature = "485"))]
@@ -398,7 +399,7 @@ pub(crate) async fn run(resources: BootResources) -> ! {
                     // Subscribers must see older peer frames or their loss before completion.
                     out.boundary(Kind::Fence, result.payload());
                     cache.store.inventory.end_native_edit(p, seconds);
-                    read_mask &= !(1 << p);
+                    operation_mask &= !(1 << p);
                 }
                 #[cfg(feature = "485")]
                 if !foreground
@@ -583,7 +584,9 @@ pub(crate) async fn run(resources: BootResources) -> ! {
             if !lines[p].busy
                 && sending[p].queued()
                 && sending[p].start(p, may_start, time.millis, |body| {
-                    if read_mask & (1 << p) != 0 && !matches!(owner[p], NormalTx::HostOperation) {
+                    if operation_mask & (1 << p) != 0
+                        && !matches!(owner[p], NormalTx::HostOperation)
+                    {
                         reads[p].other_send_started(body);
                     }
                 })
@@ -883,7 +886,7 @@ pub(crate) async fn run(resources: BootResources) -> ! {
                             let busy = !moves.is_empty()
                                 || cache.store.inventory.walking()
                                 || cache.store.inventory.has_mode_requests()
-                                || read_mask != 0
+                                || operation_mask != 0
                                 || (0..PORT_COUNT).any(|p| {
                                     #[cfg(feature = "485")]
                                     if stock_queue.pending(p) {
@@ -943,16 +946,22 @@ pub(crate) async fn run(resources: BootResources) -> ! {
                                     | method::NORMAL_BLOCK_CACHE
                                     | method::NORMAL_STATUS_CACHE
                                     | method::NORMAL_PRESENCE
-                                    | method::NORMAL_SUBSCRIPTIONS,
+                                    | method::NORMAL_SUBSCRIPTIONS
+                                    | method::NORMAL_OPERATIONS,
                                     _,
                                     _,
                                 ) if raw => call.error(BridgeError::WrongMode),
                                 (method::NORMAL_SUBSCRIPTIONS, service::REQUEST, []) => {
                                     call.ok(&cache.subscriptions(trace_mask, errors.mask()))
                                 }
-                                (method::NORMAL_SUBSCRIPTIONS, _, _) => {
-                                    call.error(BridgeError::InvalidRequest)
+                                (method::NORMAL_OPERATIONS, service::REQUEST, []) => {
+                                    call.ok(&[operation_mask])
                                 }
+                                (
+                                    method::NORMAL_SUBSCRIPTIONS | method::NORMAL_OPERATIONS,
+                                    _,
+                                    _,
+                                ) => call.error(BridgeError::InvalidRequest),
                                 (method::NORMAL_BLOCK_CACHE, _, _) => cache.handle(&call),
                                 (method::NORMAL_STATUS_CACHE, _, _) => {
                                     cache.status_handle(&call, seconds)
@@ -975,7 +984,7 @@ pub(crate) async fn run(resources: BootResources) -> ! {
                                 ) => match NormalOperation::parse(call.method, key, time.millis) {
                                     Err(e) => call.error(e),
                                     Ok(slot)
-                                        if read_mask & (1 << *p) == 0
+                                        if operation_mask & (1 << *p) == 0
                                             && slot.heating_edit_target().is_none_or(
                                                 |(subnet, node)| {
                                                     cache.store.inventory.begin_native_mode_edit(
@@ -989,7 +998,7 @@ pub(crate) async fn run(resources: BootResources) -> ! {
                                     {
                                         if let Some(read) = reads.get_mut(usize::from(*p)) {
                                             *read = slot;
-                                            read_mask |= 1 << *p;
+                                            operation_mask |= 1 << *p;
                                             call.ok(call.body)
                                         } else {
                                             call.error(BridgeError::InvalidRequest)

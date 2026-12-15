@@ -48,6 +48,7 @@ const FEATURE_CLIENT_PRESENCE: u32 = 1 << 20;
 const FEATURE_UPDATE_SESSION: u32 = 1 << 21;
 const FEATURE_ADDITIVE_SUBSCRIPTIONS: u32 = 1 << 22;
 const FEATURE_NORMAL_SUBSCRIPTIONS: u32 = 1 << 23;
+const FEATURE_NORMAL_OPERATIONS: u32 = 1 << 24;
 const UPDATE_ACQUIRE: u8 = 1;
 const UPDATE_COMPLETE: u8 = 2;
 const UPDATE_BUSY: u8 = 3;
@@ -277,6 +278,7 @@ impl<'a> Call<'a> {
                         | FEATURE_ADDITIVE_SUBSCRIPTIONS
                         | FEATURE_NORMAL_SUBSCRIPTIONS)
                         .to_le_bytes()[2],
+                    FEATURE_NORMAL_OPERATIONS.to_le_bytes()[3],
                 ],
             ),
             (REQUEST, FIRMWARE_BUILD) if self.body.is_empty() => {

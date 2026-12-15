@@ -1015,6 +1015,8 @@ def run(path, ram, fast=False, *, board, normal_reads=False, client_script=None,
                     extension(11, b"\x08", True)
                     exchanges[3].append((GROUP_READ, None))
                     extension(15, GROUP_KEY)
+            elif method == 0x544bf01d:
+                assert data[0] == 4 and data[5:] == bytes([8 if phase == "normal-block" else 0])
             elif method == 0x544bf00f:
                 if phase in ("timing-query", "timing-miss"):
                     if data[0] == 4:
@@ -1035,6 +1037,7 @@ def run(path, ram, fast=False, *, board, normal_reads=False, client_script=None,
                 elif data[0] == 4:
                     assert phase == "normal-block"
                     assert data[5:] == GROUP_KEY
+                    extension(0x1d)  # Only port 3 is occupied.
                     extension(15, GROUP_KEY)  # busy, not a second query
                     extension(2, b"\x01\x01", True)  # cannot abandon the read
                 elif data[5:7] == bytes([3,4]):
@@ -1053,12 +1056,15 @@ def run(path, ram, fast=False, *, board, normal_reads=False, client_script=None,
                     assert (6, bytes.fromhex("0406f04b54 0ff04b54 01") + GROUP_KEY) in actual
                     assert (6, bytes.fromhex("0306f04b54 02f04b54 01")) in actual, (actual[-10:], list(wire_log))
                     phase = "normal-status"
+                    assert (6, bytes.fromhex("041df04b54 08")) in actual
+                    extension(0x1d)  # The previous terminal released port 3.
                     exchanges[3].append((bytes.fromhex("17f00004 010208ff"), None))
                     extension(16, bytes.fromhex("03010018 7f01 010208ff"))
             elif method == 0x544bf010:
                 assert phase == "normal-status"
                 if data[0] == 4:
                     assert data[5:] == bytes.fromhex("03010018 7f01 010208ff")
+                    assert (6, bytes.fromhex("041df04b54 00")) in actual
                     extension(15, bytes.fromhex("0300 00008000 0000 0000"))
                 elif data[5:7] == bytes([3,0]):
                     assert data[0] == 2
@@ -1824,7 +1830,7 @@ def run(path, ram, fast=False, *, board, normal_reads=False, client_script=None,
                         if packet == (6, bytes.fromhex("0302f04b540101")):
                             raw_mode = decoder.literal_header = True
                     elif confirming_boot:
-                        assert packet == (6, bytes.fromhex("0401f04b54080005bffeff"))
+                        assert packet == (6, bytes.fromhex("0401f04b54080005bffeff01"))
                         confirming_boot = False
                         incoming.extend(queued)
                     else:
@@ -1868,14 +1874,14 @@ def run(path, ram, fast=False, *, board, normal_reads=False, client_script=None,
         return
     if baud_trial:
         version = bytes.fromhex("048f0100000300")
-        caps = bytes.fromhex("0401f04b54080005bffeff")
+        caps = bytes.fromhex("0401f04b54080005bffeff01")
         mask = bytes.fromhex("040bf04b5401") + bytes(20)
         responses = [(rate, data) for rate, kind, data in baud_packets if kind == 6 and data[0] != 2]
         trace_set = bytes.fromhex("030bf04b5401")
         assert responses == [(313, version), (313, version), (313, trace_set), (16, version),
                              (16, caps), (312, trace_set), (312, mask),
                              (312, bytes.fromhex("0302f04b540101")),
-                             (16, bytes.fromhex("0401f04b54080105bffeff"))], responses
+                             (16, bytes.fromhex("0401f04b54080105bffeff01"))], responses
         assert (16, 1, bytes.fromhex("030502")) in baud_packets
         assert [rate for rate, kind, data in baud_packets if kind == 0xd0 and data[6:-1] == BODY
                 ] == [313, 313, 16], baud_packets
@@ -1899,7 +1905,7 @@ def run(path, ram, fast=False, *, board, normal_reads=False, client_script=None,
                      line_sends, expected_rx_acks - received_rx_acks, list(wire_log))
     assert actual[:4] == [
         (6, bytes.fromhex(x))
-        for x in ("048f0100000300", "0400000000", "0401f04b54080005bffeff")
+        for x in ("048f0100000300", "0400000000", "0401f04b54080005bffeff01")
     ] + [
         (
             6,
