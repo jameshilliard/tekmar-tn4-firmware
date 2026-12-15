@@ -2,6 +2,7 @@
 //! Device methods belong to the tN4 dispatcher, not to this layer.
 use crate::tpck::{Packet, TRPC};
 pub mod method;
+pub mod subscriptions;
 use method::*;
 
 pub mod service {
@@ -46,13 +47,14 @@ const FEATURE_STATUS_CACHE: u32 = 1 << 19;
 const FEATURE_CLIENT_PRESENCE: u32 = 1 << 20;
 const FEATURE_UPDATE_SESSION: u32 = 1 << 21;
 const FEATURE_ADDITIVE_SUBSCRIPTIONS: u32 = 1 << 22;
+const FEATURE_SUBSCRIPTION_CLAIMS: u32 = 1 << 23;
 const UPDATE_ACQUIRE: u8 = 1;
 const UPDATE_COMPLETE: u8 = 2;
 const UPDATE_BUSY: u8 = 3;
 const CLIENT_JOIN: u8 = 1;
 const CLIENT_PRESENT: u8 = 2;
 const CLIENT_LEAVE: u8 = 3;
-const MAX_CLIENT_VERSION: usize = 22;
+const MAX_CLIENT_VERSION: usize = 19;
 const HEADER_BYTES: usize = 1 + size_of::<u32>();
 const IMAGE_MAGIC: &[u8; 8] = b"TEKMARFW";
 const GIT_REVISION_BYTES: usize = 40;
@@ -252,7 +254,8 @@ impl<'a> Call<'a> {
                         | FEATURE_STATUS_CACHE
                         | FEATURE_CLIENT_PRESENCE
                         | FEATURE_UPDATE_SESSION
-                        | FEATURE_ADDITIVE_SUBSCRIPTIONS)
+                        | FEATURE_ADDITIVE_SUBSCRIPTIONS
+                        | FEATURE_SUBSCRIPTION_CLAIMS)
                         .to_le_bytes()[2],
                 ],
             ),
@@ -260,7 +263,7 @@ impl<'a> Call<'a> {
                 self.response(self.method, &FIRMWARE_INFO)
             }
             (_, CLIENT_PRESENCE) if raw => self.error(BridgeError::WrongMode),
-            (UPDATE, CLIENT_PRESENCE) if valid_client_presence(self.body) => {
+            (UPDATE, CLIENT_PRESENCE) if announcement(self.body).is_some() => {
                 // Every listener sees the same report, including the sender.
                 Reply::report(CLIENT_PRESENCE, self.body)
             }
@@ -292,17 +295,24 @@ impl<'a> Call<'a> {
     }
 }
 
-fn valid_client_presence(body: &[u8]) -> bool {
-    let [CLIENT_JOIN | CLIENT_PRESENT | CLIENT_LEAVE, role, tail @ ..] = body else {
-        return false;
+fn announcement(body: &[u8]) -> Option<([u8; 8], subscriptions::Streams)> {
+    let [
+        kind @ (CLIENT_JOIN | CLIENT_PRESENT | CLIENT_LEAVE),
+        role,
+        tail @ ..,
+    ] = body
+    else {
+        return None;
     };
-    let Some((id, version)) = tail.split_first_chunk::<8>() else {
-        return false;
-    };
-    *role != 0
-        && u64::from_le_bytes(*id) != 0
+    let (id, tail) = tail.split_first_chunk::<8>()?;
+    let (streams, version) = tail.split_first_chunk::<3>()?;
+    let wanted = subscriptions::Streams::parse(*streams)?;
+    (*role != 0
+        && *id != [0; 8]
+        && (*kind != CLIENT_LEAVE || wanted == subscriptions::Streams::NONE)
         && (1..=MAX_CLIENT_VERSION).contains(&version.len())
-        && version.iter().all(u8::is_ascii_graphic)
+        && version.iter().all(u8::is_ascii_graphic))
+    .then_some((*id, wanted))
 }
 
 #[cfg(test)]
@@ -320,7 +330,7 @@ mod tests {
             .management(raw, true)
             .unwrap()
         };
-        let mut body = *b"\x01\x02abcdefgh1.0";
+        let mut body = *b"\x01\x02abcdefgh\0\0\x001.0";
         for kind in [1, 2, 3] {
             body[0] = kind;
             let report = relay(UPDATE, &body, false);
@@ -332,7 +342,10 @@ mod tests {
         assert_eq!(relay(UPDATE, &body, true).payload(), error(3));
         assert_eq!(relay(REQUEST, &body, false).payload()[5..], error(2)[5..]);
         for invalid in [
-            &body[..10],
+            &body[..13],
+            b"\x01\x01abcdefgh\x20\0\0v",
+            b"\x01\x01abcdefgh\0\x80\0v",
+            b"\x03\x01abcdefgh\x01\0\0v",
             b"\x04\x01abcdefgh1",
             b"\x01\x00abcdefgh1",
             b"\x01\x01abcdefgh\n",

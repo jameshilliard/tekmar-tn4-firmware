@@ -106,7 +106,7 @@ a resync notice replaces lost changes; the gateway never waits for a client.
 ## Shared device storage
 
 One foreground-owned SRAM arena serves all five kinds of records. It is
-22,532 bytes on either 482 and 22,816 bytes on the 485. From low addresses
+22,388 bytes on either 482 and 22,672 bytes on the 485. From low addresses
 to high addresses:
 
 | Region | Cost |

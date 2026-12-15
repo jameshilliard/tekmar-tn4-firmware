@@ -175,6 +175,7 @@ pub(crate) async fn run(resources: BootResources) -> ! {
     let mut baud = Acquisition::new();
     let mut mode = tpck::mode::Selection::NORMAL;
     let mut trace_mask = 0u8;
+    let mut claims = tekmar_tn4_firmware::trpc::subscriptions::Claims::EMPTY;
     let mut reboot = false;
     let mut occupied = [false; PORT_COUNT];
     let mut owner = [NormalTx::Idle; PORT_COUNT];
@@ -895,7 +896,17 @@ pub(crate) async fn run(resources: BootResources) -> ! {
                                 || occupied.contains(&true)
                                 || sending.iter().any(|line| !line.empty())
                                 || lines.iter().any(LineState::busy);
+                            let guard = if raw {
+                                None
+                            } else {
+                                claims.check(
+                                    &call,
+                                    seconds,
+                                    cache.subscriptions(trace_mask, errors.mask()),
+                                )
+                            };
                             let reply = match (call.method, call.service, call.body) {
+                                _ if let Some(reply) = guard => reply,
                                 (method::TRAFFIC_COUNTS, service::REQUEST, _) => {
                                     cache.store.inventory.traffic.read(&call)
                                 }
@@ -942,7 +953,8 @@ pub(crate) async fn run(resources: BootResources) -> ! {
                                     | method::NORMAL_STATUS_READ
                                     | method::NORMAL_BLOCK_CACHE
                                     | method::NORMAL_STATUS_CACHE
-                                    | method::NORMAL_PRESENCE,
+                                    | method::NORMAL_PRESENCE
+                                    | method::NORMAL_SUBSCRIPTIONS,
                                     _,
                                     _,
                                 ) if raw => call.error(BridgeError::WrongMode),

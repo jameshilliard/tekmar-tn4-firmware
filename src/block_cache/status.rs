@@ -138,7 +138,7 @@ pub struct StatusCache {
     pages: [Page; PAGES],
     groups: [SnowGroup; GROUPS],
     used: u16,
-    changes: super::changes::Changes,
+    pub(super) changes: super::changes::Changes,
     missed: u32,
     probes: u32,
     evictions: u32,

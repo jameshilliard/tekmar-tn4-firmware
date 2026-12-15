@@ -68,7 +68,7 @@ the request body is empty. All integers are little endian.
 | --- | --- | --- |
 | 00000187 FirmwareRevision | Request, zero or two placeholder bytes | u16 numeric revision, 0 for this unnumbered custom image |
 | 0000018F ProtocolVersion | Request, zero or two placeholder bytes | u16 tHA protocol version, currently 3 |
-| 544BF001 BridgeCapabilities | Request | Three u8 values: version (8), mode (0 Normal, 1 Raw), field port count. Remaining bytes are one little-endian feature bitmap: bit 0 Raw, 1 ROM update, 2 Normal trace, 3 error reporting, 4 Normal identity read, 5 traffic counters, 7 Normal status read, 9 Normal announcements, 10 Normal bitmap block reads and guarded edits, 11 ordered Normal trace loss notices, 12 Normal subnet discovery, 13 trace-ordered native operation results, 14 link timing, 15 Normal stage commands, 16 Normal service frames, 17 Normal block cache, 18 Normal presence, 19 Normal operating status cache, 20 client presence, 21 coordinated update handoff, 22 additive diagnostic subscriptions. Bits 6 and 8 are retired. |
+| 544BF001 BridgeCapabilities | Request | Three u8 values: version (8), mode (0 Normal, 1 Raw), field port count. Remaining bytes are one little-endian feature bitmap: bit 0 Raw, 1 ROM update, 2 Normal trace, 3 error reporting, 4 Normal identity read, 5 traffic counters, 7 Normal status read, 9 Normal announcements, 10 Normal bitmap block reads and guarded edits, 11 ordered Normal trace loss notices, 12 Normal subnet discovery, 13 trace-ordered native operation results, 14 link timing, 15 Normal stage commands, 16 Normal service frames, 17 Normal block cache, 18 Normal presence, 19 Normal operating status cache, 20 client presence, 21 coordinated update handoff, 22 additive diagnostic subscriptions, 23 subscription claims. Bits 6 and 8 are retired. |
 | 544BF002 SetBridgeMode | Update, mode u8, options u8 | Echo both bytes. `00 00`: Normal. `01 00`: 485 base Raw. `01 01`: Raw with 482 extension records. Busy while a bus operation, inventory walk or local ACK is outstanding. Every accepted selection clears the ACK mask, including reselecting extended Raw. |
 | 544BF003 PortDrops | Request, port u8 | Port u8, valid records dropped u32, invalid records dropped u32. |
 | 544BF004 FirmwareBuild | Request | The complete 52-byte [firmware identity](#firmware-identity), identical to flash. |
@@ -95,28 +95,53 @@ the request body is empty. All integers are little endian.
 | 544BF019 NormalStatusCache | Request, Update, Report | [Last observed operating status, change stream and background reads](status-cache.md). Reading the directory does not transmit on the bus. |
 | 544BF01A ClientPresence | Update, Report | Normal only. Relay a host announcement to all listeners, including the sender. No tN4 operation. |
 | 544BF01B UpdateSession | Update | Phase u8, nonzero updater ID u64 LE. The response carries both fields. See below. |
+| 544BF01C NormalSubscriptions | Request, empty | Normal only. Atomic snapshot: active streams (3 bytes), then required streams (3 bytes). No field-bus operation. |
 
 ### Shared UART clients
 
-Feature bit 20 is for applications sharing the gateway, not devices on
+Feature bits 20 and 23 are for applications sharing the gateway, not devices on
 the field buses. An Update produces one Report with the same body, **not**
-an additional response. The gateway keeps no roster. Clients send:
+an additional response. Clients send:
 
 * Kind u8: 1 Join, 2 Present, 3 Leave.
 * Application u8: 1 Python library, 2 tekmarshark, 3 CLI. Zero is reserved.
   Retain unknown nonzero roles.
 * A nonzero random u64 LE generated on opening this Normal session. This
   distinguishes simultaneous instances, not machines or authenticated users.
-* Client library version, 1..22 ASCII bytes in the range 0x21..0x7E.
+* Requested streams (3 bytes as below); all zero on Leave.
+* Client library version, 1..19 ASCII bytes in the range 0x21..0x7E.
   Do not include hostnames, addresses or credentials.
 
-Announce Join after subscribing. Existing clients answer another session's
+Send Join at connection or to ask for a fresh roster. Existing clients answer another session's
 Join with Present; concurrent joins can share a reply. Never answer your
 own report, Present or Leave. Send Present every 30 seconds to repair missed
 reports and expire clients after 90 seconds without an announcement. Leave
 is best effort. Only participating clients are visible. Presence grants no
 exclusive access, does not identify ordinary requests, and stops in Raw or
 ROM ISP. Use the coordinated handoff below when sharing the UART.
+
+Each stream set has three independent bytes:
+
+1. Bits 0..4: ReportingState, NormalBlockCache, NormalStatusCache,
+   NormalPresence (device directory), SetbackEnable.
+2. NormalTrace physical port mask.
+3. ErrorReporting physical port mask plus bit 5 for gateway errors.
+
+Reserved and absent-port bits must be zero. Send Present with the complete
+new set and wait for its echo **before** enabling streams. Announcements
+do not switch anything on. Release only after the last local consumer exits.
+NormalSubscriptions returns what is on now and the union of live requests,
+including the caller. Do not infer permission to stop from a missing reply.
+The MCU rejects a conflicting stop, mask replacement or switch to Raw with
+Busy at dispatch; a protected stock flag instead replies with its actual
+enabled value. No change disables a protected stream. Releasing a request,
+leaving or expiring does not automatically disable anything.
+
+The MCU remembers eight requesting sessions individually. Additional
+requests are combined conservatively until 90 seconds after the last
+overflow renewal. This may delay release. A reboot clears requests; clients
+must rejoin and reestablish their subscriptions. Claims coordinate live
+clients, not ROM handoffs or authentication.
 
 ### Coordinated updates
 
@@ -564,8 +589,8 @@ Request returns the effective mask without bit 7. Unsupported selections
 are rejected without changing the mask, including port 4 on a 485.
 
 On a shared UART, add only the required sources, filter records locally,
-and leave the selection intact on disconnect. There is no per-host
-reference count. Replacing or clearing a mask is a gateway-wide operation.
+and leave the selection intact on disconnect. Replacing or clearing a
+mask is gateway-wide and subject to [claims](#shared-uart-clients).
 
 ## Normal-mode trace
 

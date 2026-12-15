@@ -168,6 +168,20 @@ pub struct Cache<'a> {
     pub status: &'a mut StatusCache,
 }
 
+impl Cache<'_> {
+    pub fn subscriptions(&self, trace: u8, errors: u8) -> crate::trpc::subscriptions::Streams {
+        crate::trpc::subscriptions::Streams::active(
+            self.store.inventory.reporting,
+            self.state.changes.subscribed,
+            self.status.changes.subscribed,
+            self.state.presence.subscribed,
+            self.store.inventory.setbacks,
+            trace,
+            errors,
+        )
+    }
+}
+
 fn logical(mask: u8, data: &[u8], len: usize) -> [u8; INLINE] {
     let positional = matches!(
         block::report_layout(mask, len),

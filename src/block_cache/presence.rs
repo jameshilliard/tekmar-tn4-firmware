@@ -67,7 +67,7 @@ enum Probe {
 
 pub(super) struct Directory {
     probes: u8,
-    subscribed: bool,
+    pub(super) subscribed: bool,
     notice: Notice,
     generation: u32,
     untracked: u32,
