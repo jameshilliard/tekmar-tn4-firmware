@@ -107,7 +107,8 @@ not infer a product from the J number alone.
 | 4A..4C | Plant mode, stage 3 fire delay and staging selection; energy-use and savings-time registers (one word each). |
 | 4D..50 | Selected mix pump hours, outdoor low and high (degH), available/enabled mix pump masks. |
 | 52..58 | Minimum/maximum room heat (52/53), room cool (54/55), and floor temperature (56/57) tables; floor cooling enable (58). |
-| 5A, 5B, 62 | Selected tank pump hours; available/enabled tank pumps; received-message count (u32). 62 is registered in the declarative catalog, not the indexed 483 reader. |
+| 5A, 5B | Selected tank pump hours; available/enabled tank pumps. |
+| 62 | [Device message counts](#device-link-counters): received and, on some peers, transmitted. |
 | 71..7D, C0..D2 | [Snowmelt configuration, slab targets and diagnostics](tn4-frames.md#addressed-snowmelt-blocks). |
 | 83..8A | Water temperature selection (boiler/mix/tank bits), tN2 link, backup source, heat pump loop mode, cooling tank target, floor dewpoint mode, minimum cooling tank target, second heat pump configuration. |
 | 8B..92 | Selected heat pump source: type, switchover mode, return heat/cool limits, outdoor heat/cool limits, minimum compressor run/off times. 8D..92 have a u16 value after the selector. |
@@ -295,11 +296,23 @@ stuffing, CRC, missing CRC delimiter, missing ACK, missing ACK delimiter,
 missing EOF and dominant bit. `49` reports a port ID followed by four u8
 counts: local busy, remote busy, lost arbitration and errors/events.
 Keep the receiving gateway port and the reported port ID separate.
-The SW 11 declarative registry also defines `62` as a little-endian u32
-received-message count; no model read table establishes that a device
-supports it. Preserve the support mask and raw counter values. Neither the
-reset/wrap behavior nor the use of these registers on a particular model
-is implied by the field layouts. No writes are defined for these blocks.
+
+`62` has no port selector. Offsets below start after the block ID and
+support mask of a `2E7` report. Each word needs all four of its mask bits.
+
+| Slots | Bits required | Little-endian u32 | Evidence |
+| --- | --- | --- | --- |
+| 0..3 | `0F` | Received messages | 483 SW 11 declarative layout and traffic comparisons. |
+| 4..7 | `F0` | Transmitted messages | Inferred from changes between reports on 532 and 553 thermostats. |
+
+Observed masks include `FF` on 532 and 553, `0F` on 654 and `00` on 402.
+Use the actual mask, not the model. A missing word is not a zero count.
+Compare the second word with frames from the peer on its direct bus,
+excluding forwarded copies. It can increase by more than the number of
+frames observed. It does not establish successful delivery or application
+acceptance. Retry accounting and reset/wrap behavior remain
+[unresolved](protocol-unknowns.md#fields-and-operations).
+No writes are defined for these blocks.
 
 ## Addressed Writes
 

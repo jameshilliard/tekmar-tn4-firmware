@@ -644,8 +644,11 @@ named flags in gateway access, network lock, group enable and warm-weather
 shutdown. The indexed NetworkLock reader always returns zero for its padding;
 the declarative layout and the captured byte leave bits 7:2 reserved.
 
-200 with the request bit set is not a status, even if its access-open bit
-is also set. A 21F setpoint-group command is not a 20F report. A 010,
+The single payload byte of `200` has request in bit 0 and access-open
+in bit 1. The 483 and 485 readers identify bits 7:2 as padding. Zero
+padding is expected; preserve and flag unexpected nonzero bits or trailing
+bytes. A request is not a status, even if the access-open bit is also set.
+A 21F setpoint-group command is not a 20F report. A 010,
 2FF or 31F broadcast can be the host's own announcement; it does not
 prove a thermostat applied it. Do not derive a current device scene from
 a timer or extrapolate a reporting peer's local clock. A capture gap or
