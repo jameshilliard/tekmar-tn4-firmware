@@ -73,7 +73,7 @@ the request body is empty. All integers are little endian.
 | 544BF003 PortDrops | Request, port u8 | Port u8, valid records dropped u32, invalid records dropped u32. |
 | 544BF004 FirmwareBuild | Request | The complete 52-byte [firmware identity](#firmware-identity), identical to flash. |
 | 544BF005 EnterFirmwareUpdate | Update | Empty positive reply. Finish transmitting it, drain the last UART stop bit, release peripherals and enter ROM ISP. No erase or application programming is performed by this call. |
-| 544BF006 BridgeError | Response only | Rejected method u32, reason u8: 1 busy, 2 invalid service/body, 3 unavailable in this mode |
+| 544BF006 BridgeError | Response only | Rejected method u32, reason u8 (1 busy, 2 invalid service/body, 3 unavailable in this mode), then the request key for port operations as described below |
 | 544BF007 Panel | Request | Boot and current inputs (two u32); Test presses and DIP transitions (two u32); LED mask, pin readback mask and lamp test active (three u32). |
 | 544BF008 LedTest | Update | Empty. Starts the panel lamp sweep. |
 | 544BF009 LinkAckMask | Update, mask u8 in Raw mode | Echo mask (bit N for port N). Zero disables local ACK. |
@@ -98,6 +98,15 @@ the request body is empty. All integers are little endian.
 | 544BF01C NormalSubscriptions | Request, empty | Normal only. Atomic snapshot of enabled streams (3 bytes). No field-bus operation. |
 
 ### Shared UART clients
+
+NormalIdentity, NormalBlockRead, NormalStatusRead, NormalBlockEdit,
+NormalAnnounce, NormalDiscover, NormalStageCommand and NormalServiceFrame
+echo the complete request body (port first) on both admission and
+rejection. In BridgeError the key follows the reason. A malformed request
+too long to echo gets no key, never a truncated key. Other methods have
+no rejection key. Match response service, method and exact key before
+accepting either outcome. Identical concurrent requests remain
+indistinguishable: coordinate writers and never retry an uncertain write.
 
 Feature bits 20 and 23 are for applications sharing the gateway, not devices on
 the field buses. An Update produces one Report with the same body, **not**

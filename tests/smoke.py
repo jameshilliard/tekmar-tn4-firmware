@@ -1050,7 +1050,7 @@ def run(path, ram, fast=False, *, board, normal_reads=False, client_script=None,
                     assert len(captured) + lost >= TRACE_BURST + 2
                     parts = [d for k, d in actual if k == 6 and d[:7] == bytes.fromhex("020ff04b54 0304")]
                     assert len(parts) == 1 and 0 < int.from_bytes(parts[0][8:12], "little") < int.from_bytes(data[8:12], "little")
-                    assert (6, bytes.fromhex("0406f04b54 0ff04b54 01")) in actual
+                    assert (6, bytes.fromhex("0406f04b54 0ff04b54 01") + GROUP_KEY) in actual
                     assert (6, bytes.fromhex("0306f04b54 02f04b54 01")) in actual, (actual[-10:], list(wire_log))
                     phase = "normal-status"
                     exchanges[3].append((bytes.fromhex("17f00004 010208ff"), None))
@@ -1069,7 +1069,7 @@ def run(path, ram, fast=False, *, board, normal_reads=False, client_script=None,
                     for part in parts:
                         assert any(t[0] == 0 and t[2:6] == part[7:11] and t[6:-1] == part[11:] for t in read_traces)
                     assert 0 < int.from_bytes(parts[0][7:11],"little") < int.from_bytes(parts[1][7:11],"little")
-                    assert actual.count((6, bytes.fromhex("0406f04b54 0ff04b54 01"))) == 2
+                    assert (6, bytes.fromhex("0406f04b54 0ff04b54 01 0300 00008000 0000 0000")) in actual
                     phase = "edit-guard"
                     extension(11, b"\x00", True)
                     exchanges[3].extend(((EDIT_READ, None), (EDIT_WRITE, None)))
@@ -1091,8 +1091,8 @@ def run(path, ram, fast=False, *, board, normal_reads=False, client_script=None,
                     extension(17, EDIT_KEY, True)  # An overlapping edit cannot replace it.
                 elif phase == "edit-guard":
                     assert data[0] == 2 and data[5:] == bytes([3,0,0,0])
-                    assert (6, bytes.fromhex("0406f04b54 11f04b54 02")) in actual
-                    assert (6, bytes.fromhex("0306f04b54 11f04b54 01")) in actual
+                    assert (6, bytes.fromhex("0406f04b54 11f04b54 02") + EDIT_KEY) in actual
+                    assert (6, bytes.fromhex("0306f04b54 11f04b54 01") + EDIT_KEY) in actual
                     phase = "edit-stale"
                     exchanges[3].append((EDIT_READ, None))
                     extension(17, EDIT_KEY, True)
@@ -1115,8 +1115,9 @@ def run(path, ram, fast=False, *, board, normal_reads=False, client_script=None,
                     announced[port] = data[6]
                 if len(announced) == 2:
                     assert announced == {2: 1, 3: 0}  # no ACK vs. ACK
-                    assert actual.count((6, bytes.fromhex("0306f04b54 12f04b54 01"))) == 2
-                    assert (6, bytes.fromhex("0406f04b54 12f04b54 02")) in actual
+                    for p in announced:
+                        assert (6, bytes.fromhex("0306f04b54 12f04b54 01") + bytes([p]) + bytes.fromhex("ff02 07e001")) in actual
+                    assert (6, bytes.fromhex("0406f04b54 12f04b54 02 03 ff02 07e001")) in actual
                     phase = "normal-stage"
                     exchanges[3].append((STAGE_PURGE, None))
                     extension(11, b"\x08", True)
@@ -1131,10 +1132,10 @@ def run(path, ram, fast=False, *, board, normal_reads=False, client_script=None,
                     extension(19, bytes.fromhex("0315"))  # cross-operation contention
                 else:
                     assert data[0] == 2 and data[5:] == bytes([3,0])
-                    assert (6, bytes.fromhex("0406f04b54 15f04b54 02")) in actual
-                    assert (6, bytes.fromhex("0306f04b54 15f04b54 02")) in actual
-                    assert (6, bytes.fromhex("0306f04b54 15f04b54 01")) in actual
-                    assert (6, bytes.fromhex("0406f04b54 13f04b54 01")) in actual
+                    assert (6, bytes.fromhex("0406f04b54 15f04b54 02") + STAGE_KEY) in actual
+                    assert (6, bytes.fromhex("0306f04b54 15f04b54 02 039f03 abf5000000")) in actual
+                    assert (6, bytes.fromhex("0306f04b54 15f04b54 01 03bf03 ab00000080")) in actual
+                    assert (6, bytes.fromhex("0406f04b54 13f04b54 01 0315")) in actual
                     assert [t[6:] for t in read_traces if t[0] == 1 and t[-2] == 4] == [STAGE_PURGE + b"\x04\0"]
                     phase = "normal-service"
                     exchanges[3].append((SERVICE_CYCLE, None))
@@ -1148,9 +1149,9 @@ def run(path, ram, fast=False, *, board, normal_reads=False, client_script=None,
                     extension(22, bytes.fromhex("03 687431c1 03"), True)
                 else:
                     assert data[0] == 2 and data[5:] == b"\x03\0"
-                    assert (6, bytes.fromhex("0406f04b54 16f04b54 02")) in actual
-                    assert (6, bytes.fromhex("0306f04b54 16f04b54 02")) in actual
-                    assert (6, bytes.fromhex("0306f04b54 16f04b54 01")) in actual
+                    assert (6, bytes.fromhex("0406f04b54 16f04b54 02") + SERVICE_KEY) in actual
+                    assert (6, bytes.fromhex("0306f04b54 16f04b54 02 03 b57431c4 cffe6321")) in actual
+                    assert (6, bytes.fromhex("0306f04b54 16f04b54 01 03 687431c1 03")) in actual
                     assert [t[6:] for t in read_traces if t[0] == 1 and t[-2] == 5] == [SERVICE_CYCLE + b"\x05\0"]
                     extension(11, b"\x00", True)
                     phase = "normal-discover"
@@ -1165,9 +1166,9 @@ def run(path, ram, fast=False, *, board, normal_reads=False, client_script=None,
                     extension(19, bytes.fromhex("0316"))  # Never replace an admitted probe.
                 else:
                     assert data[0] == 2 and data[6:] == b"\0"
-                    assert (6, bytes.fromhex("0306f04b54 13f04b54 02")) in actual
-                    assert (6, bytes.fromhex("0406f04b54 13f04b54 02")) in actual
-                    assert actual.count((6, bytes.fromhex("0406f04b54 13f04b54 01"))) == 2
+                    assert (6, bytes.fromhex("0306f04b54 13f04b54 02 0315")) in actual
+                    assert (6, bytes.fromhex("0406f04b54 13f04b54 02 031500")) in actual
+                    assert (6, bytes.fromhex("0406f04b54 13f04b54 01 0316")) in actual
                     phase = "normal-silent"
                     exchanges[4].append((bytes.fromhex("6d70000b 3412 00 01000000 00000000"), None))
                     extension(15, bytes.fromhex("0400 01000000 3412 0000"))

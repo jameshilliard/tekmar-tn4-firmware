@@ -56,10 +56,13 @@ const CLIENT_PRESENT: u8 = 2;
 const CLIENT_LEAVE: u8 = 3;
 const MAX_CLIENT_VERSION: usize = 19;
 const HEADER_BYTES: usize = 1 + size_of::<u32>();
+const ERROR_BYTES: usize = size_of::<u32>() + 1;
 const IMAGE_MAGIC: &[u8; 8] = b"TEKMARFW";
 const GIT_REVISION_BYTES: usize = 40;
 const IMAGE_INFO_BYTES: usize = IMAGE_MAGIC.len() + 2 * size_of::<u16>() + GIT_REVISION_BYTES;
 pub const MAX_REPLY_BYTES: usize = HEADER_BYTES + crate::block_cache::StatusCache::MAX_ROW;
+// Even a Normal service frame (port and maximum tN4 body) fits a rejection.
+const _: () = assert!(HEADER_BYTES + ERROR_BYTES + 1 + crate::tn4::MAX_BYTES <= MAX_REPLY_BYTES);
 const _: () = assert!(crate::block_cache::StatusCache::MAX_ROW >= crate::block_cache::MAX_ROW);
 const _: () = assert!(crate::block_cache::MAX_ROW >= crate::normal_read::MAX_RESULT);
 const _: () = assert!(crate::normal_read::MAX_RESULT >= crate::diagnostics::CAPTURE_BYTES);
@@ -204,10 +207,27 @@ impl<'a> Call<'a> {
 
     #[inline(never)]
     pub fn error(&self, reason: BridgeError) -> Reply {
-        let mut body = [0; 5];
+        let mut body = [0; ERROR_BYTES];
         body[..4].copy_from_slice(&self.method.to_le_bytes());
         body[4] = reason as u8;
-        self.response(BRIDGE_ERROR, &body)
+        let mut reply = self.response(BRIDGE_ERROR, &body);
+        // Several hosts may see the same reply. Echo the admission key even
+        // on Busy. Never truncate a malformed, oversized key into a valid one.
+        if matches!(
+            self.method,
+            NORMAL_IDENTITY
+                | NORMAL_BLOCK_READ
+                | NORMAL_STATUS_READ
+                | NORMAL_BLOCK_EDIT
+                | NORMAL_ANNOUNCE
+                | NORMAL_DISCOVER
+                | NORMAL_STAGE_COMMAND
+                | NORMAL_SERVICE_FRAME
+        ) && !reply.append(self.body)
+        {
+            return self.response(BRIDGE_ERROR, &body);
+        }
+        reply
     }
 
     pub fn requests_rom(&self) -> bool {
@@ -321,6 +341,35 @@ fn valid_announcement(body: &[u8]) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn port_rejections_echo_the_exact_key_without_truncation() {
+        let reject = |method, body: &[u8]| {
+            Call {
+                service: REQUEST,
+                method,
+                body,
+            }
+            .error(BridgeError::Busy)
+        };
+        let key = [3, 0x12, 8];
+        assert_eq!(
+            reject(NORMAL_IDENTITY, &key).payload(),
+            &[4, 6, 0xf0, 0x4b, 0x54, 13, 0xf0, 0x4b, 0x54, 1, 3, 0x12, 8]
+        );
+        let longest = [0x35; 1 + crate::tn4::MAX_BYTES];
+        assert_eq!(
+            &reject(NORMAL_SERVICE_FRAME, &longest).payload()[10..],
+            &longest
+        );
+        assert_eq!(
+            reject(NORMAL_BLOCK_READ, &[0; MAX_REPLY_BYTES])
+                .payload()
+                .len(),
+            10
+        );
+        assert_eq!(reject(SET_BRIDGE_MODE, &key).payload().len(), 10);
+    }
 
     #[test]
     fn client_presence_is_one_normal_report_without_mode_or_bus_changes() {
