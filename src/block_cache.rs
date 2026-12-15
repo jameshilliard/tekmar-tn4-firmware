@@ -169,8 +169,8 @@ pub struct Cache<'a> {
 }
 
 impl Cache<'_> {
-    pub fn subscriptions(&self, trace: u8, errors: u8) -> crate::trpc::subscriptions::Streams {
-        crate::trpc::subscriptions::Streams::active(
+    pub fn subscriptions(&self, trace: u8, errors: u8) -> [u8; 3] {
+        crate::trpc::subscriptions::active(
             self.store.inventory.reporting,
             self.state.changes.subscribed,
             self.status.changes.subscribed,

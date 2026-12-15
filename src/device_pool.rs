@@ -6,8 +6,7 @@ use crate::inventory::{Device, NODES, SLOTS};
 use crate::tn4::PORT_COUNT;
 
 // Main SRAM after per-board protocol state and both stack reservations.
-pub(crate) const BYTES: usize =
-    if PORT_COUNT == 4 { 22_816 } else { 22_532 } - size_of::<crate::trpc::subscriptions::Claims>();
+pub(crate) const BYTES: usize = if PORT_COUNT == 4 { 22_816 } else { 22_532 };
 #[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
 #[repr(C)]
 pub(crate) struct Peer {

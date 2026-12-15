@@ -2,7 +2,7 @@
 //! Device methods belong to the tN4 dispatcher, not to this layer.
 use crate::tpck::{Packet, TRPC};
 pub mod method;
-pub mod subscriptions;
+pub(crate) mod subscriptions;
 use method::*;
 
 pub mod service {
@@ -47,7 +47,7 @@ const FEATURE_STATUS_CACHE: u32 = 1 << 19;
 const FEATURE_CLIENT_PRESENCE: u32 = 1 << 20;
 const FEATURE_UPDATE_SESSION: u32 = 1 << 21;
 const FEATURE_ADDITIVE_SUBSCRIPTIONS: u32 = 1 << 22;
-const FEATURE_SUBSCRIPTION_CLAIMS: u32 = 1 << 23;
+const FEATURE_NORMAL_SUBSCRIPTIONS: u32 = 1 << 23;
 const UPDATE_ACQUIRE: u8 = 1;
 const UPDATE_COMPLETE: u8 = 2;
 const UPDATE_BUSY: u8 = 3;
@@ -255,7 +255,7 @@ impl<'a> Call<'a> {
                         | FEATURE_CLIENT_PRESENCE
                         | FEATURE_UPDATE_SESSION
                         | FEATURE_ADDITIVE_SUBSCRIPTIONS
-                        | FEATURE_SUBSCRIPTION_CLAIMS)
+                        | FEATURE_NORMAL_SUBSCRIPTIONS)
                         .to_le_bytes()[2],
                 ],
             ),
@@ -263,7 +263,7 @@ impl<'a> Call<'a> {
                 self.response(self.method, &FIRMWARE_INFO)
             }
             (_, CLIENT_PRESENCE) if raw => self.error(BridgeError::WrongMode),
-            (UPDATE, CLIENT_PRESENCE) if announcement(self.body).is_some() => {
+            (UPDATE, CLIENT_PRESENCE) if valid_announcement(self.body) => {
                 // Every listener sees the same report, including the sender.
                 Reply::report(CLIENT_PRESENCE, self.body)
             }
@@ -295,24 +295,27 @@ impl<'a> Call<'a> {
     }
 }
 
-fn announcement(body: &[u8]) -> Option<([u8; 8], subscriptions::Streams)> {
+fn valid_announcement(body: &[u8]) -> bool {
     let [
         kind @ (CLIENT_JOIN | CLIENT_PRESENT | CLIENT_LEAVE),
         role,
         tail @ ..,
     ] = body
     else {
-        return None;
+        return false;
     };
-    let (id, tail) = tail.split_first_chunk::<8>()?;
-    let (streams, version) = tail.split_first_chunk::<3>()?;
-    let wanted = subscriptions::Streams::parse(*streams)?;
-    (*role != 0
+    let Some((id, tail)) = tail.split_first_chunk::<8>() else {
+        return false;
+    };
+    let Some((streams, version)) = tail.split_first_chunk::<3>() else {
+        return false;
+    };
+    *role != 0
         && *id != [0; 8]
-        && (*kind != CLIENT_LEAVE || wanted == subscriptions::Streams::NONE)
+        && subscriptions::valid(*streams)
+        && (*kind != CLIENT_LEAVE || *streams == [0; 3])
         && (1..=MAX_CLIENT_VERSION).contains(&version.len())
-        && version.iter().all(u8::is_ascii_graphic))
-    .then_some((*id, wanted))
+        && version.iter().all(u8::is_ascii_graphic)
 }
 
 #[cfg(test)]
